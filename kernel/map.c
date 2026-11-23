@@ -65,6 +65,8 @@ struct rs_extent {
 	u32 loc0;
 	u32 loc1;
 	atomic_t used;
+	/* Written under the extent lock. Set means a page may be short. */
+	u8 short_hint;
 };
 
 struct rs_reserve {
@@ -1502,6 +1504,164 @@ void rs_map_finish_write(u64 off, u8 ok_mask)
 	else if ((state & RS_S_USED) && !short_new && short_old &&
 		 percpu_counter_sum(&m->degraded_slots) > 0)
 		percpu_counter_dec(&m->degraded_slots);
+	if (short_new)
+		WRITE_ONCE(m->extents[ext_i].short_hint, 1);
+	spin_unlock_irqrestore(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
+}
+
+static u32 *rs_ext_loc(struct rs_extent *ext, u8 which)
+{
+	return which ? &ext->loc1 : &ext->loc0;
+}
+
+/* Caller holds the extent lock. */
+static int rs_rebuild_try(struct rs_map *m, struct rs_extent *ext, u32 slot,
+			  u8 state, struct rs_rebuild_job *job)
+{
+	u8 valid = state & (RS_S_C0 | RS_S_C1);
+	u8 missing = (u8)((RS_S_C0 | RS_S_C1) & ~valid);
+	u32 src_loc, dst_loc, loc;
+	u8 src, dst;
+
+	if (!valid || !missing || (state & RS_S_BUSY))
+		return -EAGAIN;
+	src = (valid & RS_S_C0) ? 0 : 1;
+	dst = (missing & RS_S_C0) ? 0 : 1;
+	src_loc = READ_ONCE(*rs_ext_loc(ext, src));
+	if (src_loc == RS_LOC_NONE || rs_loc_health(m, src_loc) != RS_NODE_UP)
+		return -EAGAIN;
+	dst_loc = READ_ONCE(*rs_ext_loc(ext, dst));
+	if (dst_loc == RS_LOC_NONE) {
+		if (rs_take_live(m, &loc, rs_loc_node(m, src_loc), true))
+			return -ENOSPC;
+		if (cmpxchg(rs_ext_loc(ext, dst), RS_LOC_NONE, loc) != RS_LOC_NONE)
+			rs_release_loc(m, loc);
+		dst_loc = READ_ONCE(*rs_ext_loc(ext, dst));
+	}
+	if (rs_loc_node(m, dst_loc) == rs_loc_node(m, src_loc) ||
+	    rs_loc_health(m, dst_loc) != RS_NODE_UP)
+		return -EAGAIN;
+	if (cmpxchg(&m->sstate[slot], state, (u8)(state | RS_S_BUSY)) != state)
+		return -EAGAIN;
+	memset(job, 0, sizeof(*job));
+	if (rs_fill(m, src_loc, slot, &job->copies.r[src]) ||
+	    rs_fill(m, dst_loc, slot, &job->copies.r[dst])) {
+		WRITE_ONCE(m->sstate[slot], state);
+		return -EAGAIN;
+	}
+	job->copies.mask = (u8)((1u << src) | (1u << dst));
+	job->off = (u64)slot << RS_PAGE_SHIFT;
+	job->src = src;
+	job->dst = dst;
+	job->dst_loc = dst_loc;
+	return 0;
+}
+
+/* Caller holds the extent lock. Setters of short_hint hold it too, so
+ * clearing it before the scan cannot lose a page that turns short.
+ */
+static int rs_rebuild_pick(struct rs_map *m, u32 ext_i, struct rs_rebuild_job *job)
+{
+	struct rs_extent *ext = &m->extents[ext_i];
+	u32 base = ext_i << (RS_EXTENT_SHIFT - RS_PAGE_SHIFT);
+	u32 pg, others = 0;
+	int ret = -ENOENT;
+
+	WRITE_ONCE(ext->short_hint, 0);
+	for (pg = 0; pg < RS_EXTENT_PAGES; pg++) {
+		u8 state = READ_ONCE(m->sstate[base + pg]);
+		int r;
+
+		if ((state & (RS_S_USED | RS_S_SHORT | RS_S_LOST)) !=
+		    (RS_S_USED | RS_S_SHORT))
+			continue;
+		if (ret != -ENOENT) {
+			others++;
+			continue;
+		}
+		r = rs_rebuild_try(m, ext, base + pg, state, job);
+		if (r == 0) {
+			ret = 0;
+			continue;
+		}
+		others++;
+		if (r == -ENOSPC)
+			ret = -ENOSPC;
+	}
+	if (others)
+		WRITE_ONCE(ext->short_hint, 1);
+	return ret;
+}
+
+int rs_map_rebuild_next(u32 *cursor, struct rs_rebuild_job *job)
+{
+	struct rs_map *m = rs_map;
+	unsigned long flags;
+	u32 ext_i;
+	int ret;
+
+	if (!m || !cursor || !job)
+		return -EINVAL;
+	if (READ_ONCE(m->prot) != RS_PROT_REPLICA2) {
+		*cursor = 0;
+		return -ENOENT;
+	}
+	for (ext_i = *cursor; ext_i < m->nr_extents; ext_i++) {
+		if (!READ_ONCE(m->extents[ext_i].short_hint))
+			continue;
+		spin_lock_irqsave(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
+		ret = rs_rebuild_pick(m, ext_i, job);
+		spin_unlock_irqrestore(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
+		if (ret == 0 || ret == -ENOSPC) {
+			*cursor = ext_i;
+			return ret;
+		}
+	}
+	*cursor = 0;
+	return -ENOENT;
+}
+
+void rs_map_rebuild_done(const struct rs_rebuild_job *job, bool ok)
+{
+	struct rs_map *m = rs_map;
+	struct rs_extent *ext;
+	unsigned long flags;
+	u32 slot, ext_i;
+	u8 state, neu, bound, valid;
+	bool short_old, short_new;
+
+	if (!m || !job || job->dst >= RS_NR_COPIES ||
+	    (job->off >> RS_PAGE_SHIFT) >= m->nr_slots)
+		return;
+	slot = (u32)(job->off >> RS_PAGE_SHIFT);
+	ext_i = slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT);
+	ext = &m->extents[ext_i];
+	spin_lock_irqsave(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
+	do {
+		state = READ_ONCE(m->sstate[slot]);
+		if (!(state & RS_S_BUSY))
+			goto out;
+		short_old = state & RS_S_SHORT;
+		short_new = short_old;
+		neu = state & (u8)~RS_S_BUSY;
+		/* A dead source turned the page LOST and a dead target dropped
+		 * the loc; neither may be undone by this copy.
+		 */
+		if (ok && (state & RS_S_USED) && !(state & RS_S_LOST) &&
+		    (state & (RS_S_C0 | RS_S_C1)) &&
+		    READ_ONCE(*rs_ext_loc(ext, job->dst)) == job->dst_loc) {
+			bound = rs_bound_mask(ext);
+			valid = (u8)((state | (1u << job->dst)) & bound &
+				     (RS_S_C0 | RS_S_C1));
+			short_new = valid != rs_wanted_mask(m, bound);
+			neu = RS_S_USED | valid | (short_new ? RS_S_SHORT : 0);
+		}
+	} while (cmpxchg(&m->sstate[slot], state, neu) != state);
+	if (short_old && !short_new && percpu_counter_sum(&m->degraded_slots) > 0)
+		percpu_counter_dec(&m->degraded_slots);
+	if (short_new)
+		WRITE_ONCE(ext->short_hint, 1);
+out:
 	spin_unlock_irqrestore(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
 }
 
@@ -1714,6 +1874,7 @@ int rs_map_node_kill(u16 node_id, u32 *lost_new)
 				bound |= RS_S_C1;
 			for (pg = 0; pg < RS_EXTENT_PAGES; pg++)
 				rs_kill_slot(m, base + pg, drop, bound, &deg, &lost);
+			WRITE_ONCE(ext->short_hint, 1);
 			if (drop & RS_S_C0) {
 				WRITE_ONCE(ext->loc0, RS_LOC_NONE);
 				rs_release_loc(m, locs[0]);

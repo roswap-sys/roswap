@@ -50,7 +50,7 @@ fn kernel_status() -> io::Result<()> {
     let mut out = io::stdout().lock();
     writeln!(
         out,
-        "slots {} used {} free_extents {} nodes {} chunks {} links_up {} degraded {} lost {} hedge_sent {} hedge_won {} key_wait {}",
+        "slots {} used {} free_extents {} nodes {} chunks {} links_up {} degraded {} lost {} hedge_sent {} hedge_won {} key_wait {} rebuilt {} rebuild_failed {}",
         stats.nr_slots,
         stats.used_slots,
         stats.free_extents,
@@ -61,7 +61,9 @@ fn kernel_status() -> io::Result<()> {
         stats.lost_slots,
         stats.hedge_sent,
         stats.hedge_won,
-        stats.key_wait_hits
+        stats.key_wait_hits,
+        stats.rebuilt_pages,
+        stats.rebuild_failed
     )?;
     for node in &stats.nodes {
         let name = match node.state {

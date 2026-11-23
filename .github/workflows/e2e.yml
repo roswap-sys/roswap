@@ -98,6 +98,10 @@ jobs:
       timeout-minutes: 8
       run: sudo python3 tests/e2e/run.py robust
 
+    - name: Background rebuild
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py rebuild
+
     - name: Collect logs
       if: failure()
       run: |

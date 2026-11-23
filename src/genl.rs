@@ -40,6 +40,8 @@ pub const RS_A_NODE_LIST: u16 = 20;
 pub const RS_A_HEDGE_SENT: u16 = 22;
 pub const RS_A_HEDGE_WON: u16 = 23;
 pub const RS_A_KEY_WAIT: u16 = 24;
+pub const RS_A_REBUILT: u16 = 25;
+pub const RS_A_REBUILD_FAIL: u16 = 26;
 
 const AF_NETLINK: i32 = 16;
 const SOCK_RAW: i32 = 3;
@@ -95,6 +97,8 @@ pub struct KernelStats {
     pub hedge_sent: u32,
     pub hedge_won: u32,
     pub key_wait_hits: u32,
+    pub rebuilt_pages: u32,
+    pub rebuild_failed: u32,
     pub nodes: Vec<NodeInfo>,
 }
 
@@ -429,6 +433,8 @@ fn stats_from_payload(payload: &[u8]) -> io::Result<KernelStats> {
         hedge_sent: attr_u32(&attrs, RS_A_HEDGE_SENT).unwrap_or(0),
         hedge_won: attr_u32(&attrs, RS_A_HEDGE_WON).unwrap_or(0),
         key_wait_hits: attr_u32(&attrs, RS_A_KEY_WAIT).unwrap_or(0),
+        rebuilt_pages: attr_u32(&attrs, RS_A_REBUILT).unwrap_or(0),
+        rebuild_failed: attr_u32(&attrs, RS_A_REBUILD_FAIL).unwrap_or(0),
         nodes: node_list(&attrs)?,
     })
 }
@@ -615,6 +621,8 @@ mod tests {
         assert_eq!(RS_A_HEDGE_SENT, 22);
         assert_eq!(RS_A_HEDGE_WON, 23);
         assert_eq!(RS_A_KEY_WAIT, 24);
+        assert_eq!(RS_A_REBUILT, 25);
+        assert_eq!(RS_A_REBUILD_FAIL, 26);
         assert_eq!([RS_NODE_UP, RS_NODE_SUSPECT, RS_NODE_DEAD], [0, 1, 2]);
         assert_eq!(GENL_ID_CTRL, 0x10);
         assert_eq!(CTRL_CMD_GETFAMILY, 3);
@@ -757,17 +765,23 @@ mod tests {
                 hedge_sent: 0,
                 hedge_won: 0,
                 key_wait_hits: 0,
+                rebuilt_pages: 0,
+                rebuild_failed: 0,
                 nodes: Vec::new(),
             }
         );
         msg.put_u32(RS_A_HEDGE_SENT, 7);
         msg.put_u32(RS_A_HEDGE_WON, 8);
         msg.put_u32(RS_A_KEY_WAIT, 9);
+        msg.put_u32(RS_A_REBUILT, 10);
+        msg.put_u32(RS_A_REBUILD_FAIL, 11);
         msg.finish();
         let counted = stats_from_payload(payload(&msg)).unwrap();
         assert_eq!(counted.hedge_sent, 7);
         assert_eq!(counted.hedge_won, 8);
         assert_eq!(counted.key_wait_hits, 9);
+        assert_eq!(counted.rebuilt_pages, 10);
+        assert_eq!(counted.rebuild_failed, 11);
         let mut bad = msg.clone();
         bad.put_bytes(RS_A_NODE_LIST, &[2, 0, 1, 0, 9]);
         bad.finish();

@@ -78,6 +78,12 @@ module_param(hb_miss_limit, uint, 0644);
 MODULE_PARM_DESC(hb_miss_limit, "missed probes before a node is suspect");
 module_param(read_hedge_us, uint, 0644);
 MODULE_PARM_DESC(read_hedge_us, "replica2 read hedge delay in microseconds");
+static uint rebuild_mbps = 1024;
+static uint rebuild_depth = 16;
+module_param(rebuild_mbps, uint, 0644);
+MODULE_PARM_DESC(rebuild_mbps, "replica2 background rebuild limit in MiB/s, 0 pauses it");
+module_param(rebuild_depth, uint, 0444);
+MODULE_PARM_DESC(rebuild_depth, "replica2 background rebuild copies in flight");
 
 struct rs_dev {
 	struct ib_device *ibdev;
@@ -947,6 +953,291 @@ static int rs_post_bounce(struct roswap_cmd *cmd, u32 which, u64 remote,
 		rs_queue_poll(qp);
 	}
 	return 0;
+}
+
+#define RS_REBUILD_MAX_DEPTH	256
+#define RS_REBUILD_IDLE_MS	1000
+#define RS_REBUILD_PASS_MS	100
+
+/* One page copy: RDMA READ from the surviving copy into page, then RDMA
+ * WRITE from page to the missing copy. The slot stays BUSY in the map for
+ * the whole copy, which keeps foreground writes and discards off it.
+ */
+struct rs_rb {
+	struct ib_cqe cqe;
+	struct page *page;
+	struct rs_qp *qp;
+	struct ib_device *dev;
+	dma_addr_t dma;
+	enum dma_data_direction dir;
+	struct rs_rebuild_job job;
+	u32 gid;
+	u32 gen;
+	int idx;
+	int set;
+	bool writing;
+};
+
+static struct rs_rb *rs_rbs;
+static int rs_nr_rbs;
+static unsigned long rs_rb_busy[BITS_TO_LONGS(RS_REBUILD_MAX_DEPTH)];
+static struct delayed_work rs_rb_dwork;
+static bool rs_rb_ready;
+static bool rs_rb_stop;
+static u32 rs_rb_cursor;
+static u32 rs_rb_pass_jobs;
+static u64 rs_rb_tokens;
+static unsigned long rs_rb_stamp;
+static int rs_rb_set;
+static atomic_t rs_rb_inflight;
+static atomic_t rs_rb_done_pages;
+static atomic_t rs_rb_failed;
+
+static void rs_rebuild_kick(void)
+{
+	if (READ_ONCE(rs_rb_ready) && !READ_ONCE(rs_rb_stop))
+		mod_delayed_work(roswap_cm, &rs_rb_dwork, 0);
+}
+
+static struct rs_rb *rs_rb_get(void)
+{
+	int i;
+
+	for (i = 0; i < rs_nr_rbs; i++) {
+		if (!test_and_set_bit(i, rs_rb_busy)) {
+			rs_rbs[i].writing = false;
+			rs_rbs[i].qp = NULL;
+			rs_rbs[i].dma = 0;
+			return &rs_rbs[i];
+		}
+	}
+	return NULL;
+}
+
+static void rs_rb_finish(struct rs_rb *rb, bool ok, bool kick)
+{
+	rs_map_rebuild_done(&rb->job, ok);
+	if (ok)
+		atomic_inc(&rs_rb_done_pages);
+	else
+		atomic_inc(&rs_rb_failed);
+	clear_bit(rb->idx, rs_rb_busy);
+	atomic_dec(&rs_rb_inflight);
+	if (kick)
+		rs_rebuild_kick();
+}
+
+static void rs_rb_done(struct ib_cq *cq, struct ib_wc *wc);
+
+/* Caller holds rcu_read_lock, which keeps the link from being freed between
+ * choosing the QP and posting to it.
+ */
+static int rs_rb_post(struct rs_rb *rb, u8 which)
+{
+	const struct rs_remote *r = &rb->job.copies.r[which];
+	bool read = which == rb->job.src;
+	struct ib_rdma_wr wr = {};
+	struct ib_device *dev;
+	struct rs_link *link;
+	struct ib_sge sge;
+	struct rs_qp *qp;
+	int ret;
+
+	link = xa_load(&rs_links, r->node_id);
+	qp = link ? rs_qp_choose(link, rb->set, false) : NULL;
+	if (!qp || !qp->dev)
+		return -ENODEV;
+	dev = qp->dev->ibdev;
+	rb->dir = read ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+	rb->dma = ib_dma_map_page(dev, rb->page, 0, PAGE_SIZE, rb->dir);
+	if (ib_dma_mapping_error(dev, rb->dma)) {
+		rb->dma = 0;
+		return -EIO;
+	}
+	rb->dev = dev;
+	rb->qp = qp;
+	rb->gid = r->gid;
+	rb->gen = r->gen;
+	sge.addr = rb->dma;
+	sge.length = PAGE_SIZE;
+	sge.lkey = qp->dev->pd->local_dma_lkey;
+	rb->cqe.done = rs_rb_done;
+	wr.wr.opcode = read ? IB_WR_RDMA_READ : IB_WR_RDMA_WRITE;
+	wr.wr.wr_cqe = &rb->cqe;
+	wr.wr.sg_list = &sge;
+	wr.wr.num_sge = 1;
+	wr.wr.send_flags = IB_SEND_SIGNALED;
+	wr.remote_addr = r->addr;
+	wr.rkey = r->rkey;
+	ret = rs_post_send(qp, &wr.wr);
+	if (ret) {
+		ib_dma_unmap_page(dev, rb->dma, PAGE_SIZE, rb->dir);
+		rb->dma = 0;
+		rb->qp = NULL;
+	}
+	return ret;
+}
+
+static void rs_rb_done(struct ib_cq *cq, struct ib_wc *wc)
+{
+	struct rs_rb *rb = container_of(wc->wr_cqe, struct rs_rb, cqe);
+	struct rs_qp *qp = rb->qp;
+	bool ok = wc->status == IB_WC_SUCCESS;
+	int ret;
+
+	(void)cq;
+	rs_credit_put(qp);
+	ib_dma_unmap_page(rb->dev, rb->dma, PAGE_SIZE, rb->dir);
+	rb->dma = 0;
+	if (!ok && wc->status != IB_WC_WR_FLUSH_ERR && qp) {
+		if (rs_wc_permanent(wc->status) &&
+		    rs_map_chunk_gen(rb->gid) == rb->gen) {
+			WRITE_ONCE(qp->link->key_wait, true);
+			atomic_inc(&rs_key_wait_hits);
+		}
+		rs_link_failed(qp->link);
+	}
+	if (ok && !rb->writing) {
+		rb->writing = true;
+		rcu_read_lock();
+		ret = rs_rb_post(rb, rb->job.dst);
+		rcu_read_unlock();
+		if (!ret)
+			return;
+		ok = false;
+	}
+	rs_rb_finish(rb, ok && rb->writing, true);
+}
+
+static void rs_rb_refill(void)
+{
+	u64 rate = (u64)READ_ONCE(rebuild_mbps) << (20 - PAGE_SHIFT);
+	u64 burst = max_t(u64, rs_nr_rbs, div_u64(rate, 10));
+	unsigned long now = jiffies;
+
+	rs_rb_tokens += div_u64(rate * (now - rs_rb_stamp), HZ);
+	if (rs_rb_tokens > burst)
+		rs_rb_tokens = burst;
+	rs_rb_stamp = now;
+}
+
+static void rs_rebuild_work(struct work_struct *work)
+{
+	unsigned long delay = msecs_to_jiffies(RS_REBUILD_IDLE_MS);
+	struct rs_rb *rb;
+	int ret;
+
+	(void)work;
+	if (READ_ONCE(rs_rb_stop))
+		return;
+	rs_rb_refill();
+	while (READ_ONCE(rebuild_mbps)) {
+		if (!rs_rb_tokens) {
+			delay = 1;
+			break;
+		}
+		rb = rs_rb_get();
+		if (!rb)
+			return;
+		ret = rs_map_rebuild_next(&rs_rb_cursor, &rb->job);
+		if (ret) {
+			clear_bit(rb->idx, rs_rb_busy);
+			if (ret == -ENOENT && rs_rb_pass_jobs)
+				delay = msecs_to_jiffies(RS_REBUILD_PASS_MS);
+			if (ret == -ENOENT)
+				rs_rb_pass_jobs = 0;
+			break;
+		}
+		rs_rb_tokens--;
+		rs_rb_pass_jobs++;
+		rs_rb_set = (rs_rb_set + 1) % rs_nr_sets;
+		rb->set = rs_rb_set;
+		atomic_inc(&rs_rb_inflight);
+		rcu_read_lock();
+		ret = rs_rb_post(rb, rb->job.src);
+		rcu_read_unlock();
+		if (ret) {
+			/* The link is down or out of credits; let it recover. */
+			rs_rb_finish(rb, false, false);
+			delay = msecs_to_jiffies(RS_REBUILD_PASS_MS);
+			break;
+		}
+	}
+	if (!READ_ONCE(rs_rb_stop))
+		queue_delayed_work(roswap_cm, &rs_rb_dwork, delay);
+}
+
+static int rs_rebuild_init(void)
+{
+	int i, n = rebuild_depth;
+
+	if (n < 1)
+		n = 1;
+	if (n > RS_REBUILD_MAX_DEPTH)
+		n = RS_REBUILD_MAX_DEPTH;
+	rs_rbs = kcalloc(n, sizeof(*rs_rbs), GFP_KERNEL);
+	if (!rs_rbs)
+		return -ENOMEM;
+	for (i = 0; i < n; i++) {
+		rs_rbs[i].page = alloc_page(GFP_KERNEL);
+		if (!rs_rbs[i].page)
+			goto err;
+		rs_rbs[i].idx = i;
+	}
+	rs_nr_rbs = n;
+	bitmap_zero(rs_rb_busy, RS_REBUILD_MAX_DEPTH);
+	INIT_DELAYED_WORK(&rs_rb_dwork, rs_rebuild_work);
+	rs_rb_stamp = jiffies;
+	WRITE_ONCE(rs_rb_stop, false);
+	WRITE_ONCE(rs_rb_ready, true);
+	queue_delayed_work(roswap_cm, &rs_rb_dwork,
+			   msecs_to_jiffies(RS_REBUILD_IDLE_MS));
+	return 0;
+err:
+	while (i--)
+		__free_page(rs_rbs[i].page);
+	kfree(rs_rbs);
+	rs_rbs = NULL;
+	return -ENOMEM;
+}
+
+static void rs_rebuild_stop(void)
+{
+	if (!READ_ONCE(rs_rb_ready))
+		return;
+	WRITE_ONCE(rs_rb_stop, true);
+	cancel_delayed_work_sync(&rs_rb_dwork);
+}
+
+/* After the links are drained, so no copy still owns a page. */
+static void rs_rebuild_free(void)
+{
+	int i;
+
+	if (!rs_rbs)
+		return;
+	WRITE_ONCE(rs_rb_ready, false);
+	if (atomic_read(&rs_rb_inflight)) {
+		/* A drain that timed out may still let the NIC touch these pages. */
+		pr_warn("rebuild: %d copies still in flight at exit, leaking pages\n",
+			atomic_read(&rs_rb_inflight));
+		return;
+	}
+	for (i = 0; i < rs_nr_rbs; i++)
+		__free_page(rs_rbs[i].page);
+	kfree(rs_rbs);
+	rs_rbs = NULL;
+	rs_nr_rbs = 0;
+}
+
+u32 roswap_rebuilt_pages(void)
+{
+	return (u32)atomic_read(&rs_rb_done_pages);
+}
+
+u32 roswap_rebuild_failed(void)
+{
+	return (u32)atomic_read(&rs_rb_failed);
 }
 
 static void rs_hedge_work(struct work_struct *work)
@@ -2274,13 +2565,16 @@ int roswap_node_set_state(u16 node_id, u32 state)
 		if (lost)
 			rs_genl_data_lost(node_id, lost);
 		pr_info("node %u dead, lost %u\n", node_id, lost);
+		rs_rebuild_kick();
 		return 0;
 	}
 	ret = rs_map_node_set_state(node_id, state);
 	if (ret < 0)
 		return ret;
-	if (ret > 0)
+	if (ret > 0) {
 		rs_genl_node_state(node_id, state, 0);
+		rs_rebuild_kick();
+	}
 	return 0;
 }
 
@@ -2309,7 +2603,10 @@ int roswap_chunk_add(u16 node_id, u32 gid, u32 epoch, u64 base, u32 remote_key,
 	} else if (link->chunk_mb != chunk_mb) {
 		return -EINVAL;
 	}
-	return rs_ensure_connected(link);
+	ret = rs_ensure_connected(link);
+	if (!ret)
+		rs_rebuild_kick();
+	return ret;
 }
 
 static void rs_key_updated(u16 node_id)
@@ -2324,6 +2621,7 @@ static void rs_key_updated(u16 node_id)
 	}
 	atomic_inc(&link->key_gen);
 	WRITE_ONCE(link->key_wait, false);
+	rs_rebuild_kick();
 	link->recover_deadline = jiffies + msecs_to_jiffies(ROSWAP_RECOVER_LIMIT_MS);
 	wake_up(&link->wq);
 	if (atomic_read(&link->state) != RS_LINK_UP) {
@@ -2808,6 +3106,9 @@ static int __init roswap_init(void)
 		ret = -ENOMEM;
 		goto err_wq;
 	}
+	ret = rs_rebuild_init();
+	if (ret)
+		goto err_wq;
 	roswap_major_id = register_blkdev(0, "roswap");
 	if (roswap_major_id < 0) {
 		ret = roswap_major_id;
@@ -2851,12 +3152,14 @@ err_conn:
 	rs_teardown_links();
 	unregister_blkdev(roswap_major_id, "roswap");
 err_wq:
+	rs_rebuild_stop();
 	if (roswap_io)
 		destroy_workqueue(roswap_io);
 	if (roswap_cm)
 		destroy_workqueue(roswap_cm);
 	roswap_io = NULL;
 	roswap_cm = NULL;
+	rs_rebuild_free();
 err_map:
 	rs_bounce_pools_free();
 	kfree(rs_sets);
@@ -2872,6 +3175,7 @@ err_dev:
 static void __exit roswap_exit(void)
 {
 	rs_genl_unregister();
+	rs_rebuild_stop();
 	rs_stop_links();
 	rs_cancel_links();
 	rs_genl_exit();
@@ -2890,6 +3194,7 @@ static void __exit roswap_exit(void)
 		destroy_workqueue(roswap_io);
 	if (roswap_cm)
 		destroy_workqueue(roswap_cm);
+	rs_rebuild_free();
 	synchronize_rcu();
 	rs_free_links();
 	rs_bounce_pools_free();

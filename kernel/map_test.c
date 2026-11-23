@@ -915,6 +915,141 @@ static void test_node_health(void)
 	expect(rs_map_node_set_state(0, 9) == -EINVAL, "bad state");
 }
 
+static u32 rebuild_all(u32 limit)
+{
+	struct rs_rebuild_job job;
+	u32 cursor = 0, done = 0;
+
+	while (done < limit && rs_map_rebuild_next(&cursor, &job) == 0) {
+		rs_map_rebuild_done(&job, true);
+		done++;
+	}
+	return done;
+}
+
+static void test_rebuild(void)
+{
+	struct rs_rebuild_job job, again;
+	struct rs_copies remote, rd;
+	struct rs_map_stats st;
+	const u64 base0 = 0x300000000ULL;
+	const u64 base1 = 0x400000000ULL;
+	const u64 base2 = 0x500000000ULL;
+	u32 cursor = 0, lost = 0, i;
+	u16 dead_id, live_id;
+
+	reset_map(2);
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOENT, "single mode has nothing to rebuild");
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2");
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOENT, "an empty map has nothing to rebuild");
+	expect(rs_map_node_add(1) == 0, "only node");
+	expect(rs_map_chunk_add(1, 0, 1, base0, 11, 2) == 0, "node 1 chunk");
+	expect(rs_map_prepare_write(0, 4096, &remote) == 0 && remote.mask == 0x1, "lone copy");
+	commit(0, &remote);
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOSPC, "no second node to rebuild onto");
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOSPC, "the extent is still waiting");
+
+	expect(rs_map_node_add(2) == 0, "node 2 joins");
+	expect(rs_map_chunk_add(2, 0, 1, base1, 22, 2) == 0, "node 2 chunk");
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == 0, "rebuild the lone copy");
+	expect(job.off == 0 && job.src == 0 && job.dst == 1, "copy 0 to copy 1");
+	expect(job.copies.mask == 0x3, "job names both copies");
+	expect(job.copies.r[0].node_id == 1 && job.copies.r[1].node_id == 2,
+	       "the new copy lands on the new node");
+	expect(job.copies.r[1].rkey == 22, "target uses node 2's key");
+	expect(rs_map_prepare_write(0, 4096, &remote) == -EBUSY, "a write waits for the copy");
+	expect(rs_map_lookup_read(0, 4096, &rd) == -EBUSY, "a read waits for the copy");
+	expect(rs_map_discard(0, 4096) == -EBUSY, "a discard waits for the copy");
+	expect(rs_map_rebuild_next(&cursor, &again) == -ENOENT, "a busy page is not handed out twice");
+	rs_map_rebuild_done(&job, true);
+	rs_map_stats(&st);
+	expect(st.degraded_slots == 0, "the copy clears the degraded count");
+	expect(rs_map_lookup_read(0, 4096, &rd) == 0 && rd.mask == 0x3, "both copies read");
+	rs_map_finish(0);
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOENT, "nothing left after the copy");
+	expect(rs_map_prepare_write(4096, 4096, &remote) == 0 && remote.mask == 0x3,
+	       "a new page in the rebuilt extent writes both copies");
+	commit(4096, &remote);
+
+	reset_map(2);
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2 for dead");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0 && rs_map_node_add(3) == 0,
+	       "three nodes");
+	expect(rs_map_chunk_add(1, 0, 1, base0, 11, 2) == 0, "chunk 1");
+	expect(rs_map_chunk_add(2, 0, 1, base1, 22, 2) == 0, "chunk 2");
+	expect(rs_map_node_set_state(3, RS_NODE_SUSPECT) == 1, "keep node 3 out of placement");
+	expect(rs_map_chunk_add(3, 0, 1, base2, 33, 2) == 0, "chunk 3");
+	for (i = 0; i < 8; i++) {
+		expect(rs_map_prepare_write((u64)i << 12, 4096, &remote) == 0, "write a page");
+		commit((u64)i << 12, &remote);
+	}
+	expect(rs_map_prepare_write(0, 4096, &remote) == 0, "find the pair");
+	dead_id = remote.r[1].node_id;
+	live_id = remote.r[0].node_id;
+	commit(0, &remote);
+	expect(rs_map_node_kill(dead_id, &lost) == 0 && lost == 0, "kill one copy");
+	rs_map_stats(&st);
+	expect(st.degraded_slots == 8, "eight short pages");
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOSPC, "a suspect node is not a target");
+	expect(rs_map_node_set_state(3, RS_NODE_UP) == 1, "node 3 is up");
+	expect(rebuild_all(100) == 8, "rebuild every short page");
+	rs_map_stats(&st);
+	expect(st.degraded_slots == 0 && st.lost_slots == 0, "nothing short or lost");
+	expect(rs_map_lookup_read(0, 4096, &rd) == 0 && rd.mask == 0x3, "both copies again");
+	expect(rd.r[0].node_id != rd.r[1].node_id, "rebuilt copies stay apart");
+	expect(rd.r[0].node_id != dead_id && rd.r[1].node_id != dead_id, "no copy on the dead node");
+	rs_map_finish(0);
+	expect(rs_map_node_kill(live_id, &lost) == 0 && lost == 0,
+	       "the rebuilt copy survives the old survivor");
+
+	reset_map(2);
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2 for failure");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0, "two nodes");
+	expect(rs_map_chunk_add(1, 0, 1, base0, 11, 2) == 0, "chunk 1");
+	expect(rs_map_chunk_add(2, 0, 1, base1, 22, 2) == 0, "chunk 2");
+	expect(rs_map_prepare_write(0, 4096, &remote) == 0 && remote.mask == 0x3, "bind both");
+	rs_map_finish_write(0, 0x1);
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == 0, "a short write is rebuilt in place");
+	expect(job.dst == 1 && job.dst_loc != RS_LOC_NONE, "into the bound copy");
+	expect(job.copies.r[1].addr == remote.r[1].addr, "same page as the failed write");
+	rs_map_rebuild_done(&job, false);
+	rs_map_stats(&st);
+	expect(st.degraded_slots == 1, "a failed copy leaves the page short");
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == 0 && job.off == 0, "the page comes back");
+
+	dead_id = job.copies.r[1].node_id;
+	expect(rs_map_node_kill(dead_id, &lost) == 0 && lost == 0, "the target dies mid copy");
+	rs_map_rebuild_done(&job, true);
+	expect(rs_map_lookup_read(0, 4096, &rd) == 0 && rd.mask == 0x1,
+	       "a copy onto a dead target is not counted");
+	rs_map_finish(0);
+	rs_map_stats(&st);
+	expect(st.degraded_slots == 1, "still short");
+
+	reset_map(2);
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2 for source death");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0, "two nodes");
+	expect(rs_map_chunk_add(1, 0, 1, base0, 11, 2) == 0, "chunk 1");
+	expect(rs_map_chunk_add(2, 0, 1, base1, 22, 2) == 0, "chunk 2");
+	expect(rs_map_prepare_write(0, 4096, &remote) == 0, "bind both");
+	rs_map_finish_write(0, 0x1);
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == 0, "start a copy");
+	expect(rs_map_node_kill(job.copies.r[job.src].node_id, &lost) == 0 && lost == 1,
+	       "the source dies mid copy");
+	rs_map_rebuild_done(&job, true);
+	expect(rs_map_lookup_read(0, 4096, &rd) == -EIO, "a lost page is not revived");
+	rs_map_stats(&st);
+	expect(st.lost_slots == 1 && st.degraded_slots == 0, "counted lost once");
+	cursor = 0;
+	expect(rs_map_rebuild_next(&cursor, &job) == -ENOENT, "a lost page is not rebuilt");
+}
+
 int main(void)
 {
 	test_copy_word();
@@ -933,6 +1068,7 @@ int main(void)
 	test_discard_write_race();
 	test_hb_step();
 	test_node_health();
+	test_rebuild();
 	rs_map_exit();
 	if (failures) {
 		fprintf(stderr, "%d failures\n", failures);

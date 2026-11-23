@@ -55,6 +55,8 @@ RS_A_NODE_LIST = 20
 RS_A_HEDGE_SENT = 22
 RS_A_HEDGE_WON = 23
 RS_A_KEY_WAIT = 24
+RS_A_REBUILT = 25
+RS_A_REBUILD_FAIL = 26
 
 STATE_NAME = {0: "up", 1: "suspect", 2: "dead"}
 
@@ -138,6 +140,8 @@ class Stats:
         self.hedge_sent = optional_u32(attrs, RS_A_HEDGE_SENT)
         self.hedge_won = optional_u32(attrs, RS_A_HEDGE_WON)
         self.key_wait = optional_u32(attrs, RS_A_KEY_WAIT)
+        self.rebuilt = optional_u32(attrs, RS_A_REBUILT)
+        self.rebuild_failed = optional_u32(attrs, RS_A_REBUILD_FAIL)
         self.nodes = []
         raw = attrs.get(RS_A_NODE_LIST, b"")
         if len(raw) % 4:

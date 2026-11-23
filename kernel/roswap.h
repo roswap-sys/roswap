@@ -70,6 +70,8 @@ enum rs_genl_attr {
 	RS_A_HEDGE_SENT,
 	RS_A_HEDGE_WON,
 	RS_A_KEY_WAIT,
+	RS_A_REBUILT,
+	RS_A_REBUILD_FAIL,
 	__RS_A_MAX,
 };
 #define RS_A_MAX (__RS_A_MAX - 1)
@@ -106,6 +108,8 @@ int roswap_links_up(void);
 u32 roswap_hedge_sent(void);
 u32 roswap_hedge_won(void);
 u32 roswap_key_wait_hits(void);
+u32 roswap_rebuilt_pages(void);
+u32 roswap_rebuild_failed(void);
 void rs_genl_node_state(u16 node_id, u32 state, u64 boot_id);
 void rs_genl_data_lost(u16 node_id, u32 lost);
 int rs_genl_register(void);

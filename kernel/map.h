@@ -49,6 +49,14 @@ struct rs_copies {
 	struct rs_remote r[RS_NR_COPIES];
 };
 
+struct rs_rebuild_job {
+	u64 off;
+	u32 dst_loc;
+	u8 src;
+	u8 dst;
+	struct rs_copies copies;
+};
+
 enum {
 	RS_NODE_UP = 0,
 	RS_NODE_SUSPECT = 1,
@@ -104,6 +112,8 @@ int rs_map_lookup_read(u64 off, u32 len, struct rs_copies *out);
 int rs_map_discard(u64 off, u32 len);
 void rs_map_finish(u64 off);
 void rs_map_finish_write(u64 off, u8 ok_mask);
+int rs_map_rebuild_next(u32 *cursor, struct rs_rebuild_job *job);
+void rs_map_rebuild_done(const struct rs_rebuild_job *job, bool ok);
 #define RS_COPY_SENT_SHIFT	8
 #define RS_COPY_FINISH		0x40000000u
 

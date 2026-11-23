@@ -206,6 +206,101 @@ static void test_flip_versus_place(void)
 	rs_map_exit();
 }
 
+static int rebuild_stop;
+
+static void *rebuild_thread(void *arg)
+{
+	struct rs_rebuild_job job;
+	u32 cursor = 0, n = 0;
+
+	(void)arg;
+	while (!__atomic_load_n(&rebuild_stop, __ATOMIC_RELAXED)) {
+		if (rs_map_rebuild_next(&cursor, &job)) {
+			usleep(10);
+			continue;
+		}
+		/* Every fourth copy fails, as a dropped target QP would. */
+		rs_map_rebuild_done(&job, (++n & 3) != 0);
+	}
+	return NULL;
+}
+
+static void *short_writer(void *arg)
+{
+	struct io_job *job = arg;
+	u32 i, round;
+
+	rs_map_test_set_cpu(job->cpu);
+	for (round = 0; round < 40; round++) {
+		for (i = 0; i < job->n; i++) {
+			struct rs_copies remote;
+			u64 off = ((u64)job->base + i) << 12;
+			int ret = rs_map_prepare_write(off, 4096, &remote);
+
+			if (ret == -EBUSY)
+				continue;
+			if (ret) {
+				job->fail++;
+				continue;
+			}
+			rs_map_finish_write(off, ((round + i) & 1) ? remote.mask : 0x1);
+		}
+		if ((round & 7) == 7)
+			rs_map_discard((u64)job->base << 12, 4096);
+	}
+	return NULL;
+}
+
+static void test_rebuild_versus_io(void)
+{
+	struct io_job jobs[2] = {
+		{ .base = 0, .n = 32, .cpu = 0 },
+		{ .base = 32, .n = 32, .cpu = 1 },
+	};
+	pthread_t io[2], rebuild;
+	struct rs_rebuild_job job;
+	struct rs_map_stats st;
+	u32 cursor = 0, spins = 0;
+	int i;
+
+	expect(rs_map_init(1) == 0, "init");
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0 && rs_map_node_add(3) == 0,
+	       "nodes");
+	expect(rs_map_chunk_add(1, 0, 1, 0x100000000ULL, 1, 8) == 0, "node 1");
+	expect(rs_map_chunk_add(2, 0, 1, 0x200000000ULL, 2, 8) == 0, "node 2");
+	expect(rs_map_chunk_add(3, 0, 1, 0x300000000ULL, 3, 8) == 0, "node 3");
+	alarm(30);
+	__atomic_store_n(&rebuild_stop, 0, __ATOMIC_RELAXED);
+	expect(pthread_create(&rebuild, NULL, rebuild_thread, NULL) == 0, "rebuild");
+	for (i = 0; i < 2; i++)
+		expect(pthread_create(&io[i], NULL, short_writer, &jobs[i]) == 0, "io");
+	usleep(2000);
+	expect(rs_map_node_kill(2, NULL) == 0, "kill during rebuild");
+	for (i = 0; i < 2; i++)
+		expect(pthread_join(io[i], NULL) == 0, "join io");
+	__atomic_store_n(&rebuild_stop, 1, __ATOMIC_RELAXED);
+	expect(pthread_join(rebuild, NULL) == 0, "join rebuild");
+	expect(jobs[0].fail == 0 && jobs[1].fail == 0, "writes kept placing");
+	check_dead_invariant(2);
+	while (spins++ < 10000) {
+		int ret = rs_map_rebuild_next(&cursor, &job);
+
+		if (ret == 0) {
+			rs_map_rebuild_done(&job, true);
+			continue;
+		}
+		rs_map_stats(&st);
+		if (ret == -ENOENT && st.degraded_slots == 0)
+			break;
+	}
+	alarm(0);
+	rs_map_stats(&st);
+	expect(st.degraded_slots == 0, "two live nodes rebuild every short page");
+	check_dead_invariant(2);
+	rs_map_exit();
+}
+
 int main(void)
 {
 	if (signal(SIGALRM, on_alarm) == SIG_ERR)
@@ -213,6 +308,7 @@ int main(void)
 	test_kill_versus_commit();
 	test_flip_versus_place();
 	test_update_versus_kill();
+	test_rebuild_versus_io();
 	if (failures) {
 		fprintf(stderr, "%d failures\n", failures);
 		return 1;

@@ -48,6 +48,7 @@ SCENARIOS = (
     "suspect",
     "dead",
     "robust",
+    "rebuild",
 )
 
 
@@ -431,6 +432,48 @@ def scenario_robust(c: Cluster) -> None:
     c.wait_state(1, "suspect", 2)
     c.unload()
     say("robust passed")
+
+
+def scenario_rebuild(c: Cluster) -> None:
+    c.bring_up(providers=3, protection="replica2", dead_after=8)
+    pages = 4096
+    expect = c.write_pattern(count=pages)
+    if c.stats().degraded != 0:
+        raise E2EError(f"a three-node write came back short ({c.stats().degraded})")
+    say("a paused rebuild leaves the dead node's pages short")
+    c.write_sysfs("rebuild_mbps", "0")
+    c.kill_provider(2)
+    c.wait_state(2, "dead", 30)
+    short = c.stats().degraded
+    if short == 0:
+        raise E2EError("killing a replica left nothing short")
+    if c.stats().lost != 0:
+        raise E2EError(f"one dead replica lost pages ({c.stats().lost})")
+    before = c.stats().rebuilt
+    time.sleep(2)
+    if c.stats().rebuilt != before or c.stats().degraded != short:
+        raise E2EError("rebuild ran while rebuild_mbps was 0")
+    say(f"rebuilding {short} pages onto the remaining node while reads continue")
+    c.start_io()
+    c.write_sysfs("rebuild_mbps", "64")
+    wait_until("degraded pages rebuilt", 60, lambda: c.stats().degraded == 0)
+    c.stop_io()
+    if c.io_failed():
+        raise E2EError("reads failed during rebuild")
+    st = c.stats()
+    if st.rebuilt - before < short:
+        raise E2EError(f"rebuilt {st.rebuilt - before} pages, want at least {short}")
+    if c.read_hash(count=pages) != expect:
+        raise E2EError("readback mismatch after rebuild")
+    say("the old survivor dies and the rebuilt copies alone serve the data")
+    c.kill_provider(1)
+    c.wait_state(1, "dead", 30)
+    st = c.stats()
+    if st.lost != 0:
+        raise E2EError(f"pages were lost after the rebuild ({st.lost})")
+    if c.read_hash(count=pages) != expect:
+        raise E2EError("rebuilt copies do not hold the written data")
+    say("rebuild passed")
 
 
 def run_named(name: str, c: Cluster) -> None:
