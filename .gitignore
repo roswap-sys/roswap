@@ -25,3 +25,4 @@ Testing/
 .vscode/
 .idea/
 *rule.md
+__pycache__/
