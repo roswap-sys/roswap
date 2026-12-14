@@ -1922,7 +1922,8 @@ static int rs_xio_from_rq(struct request *rq, struct rs_xio *io)
 		while (off < bv.bv_len) {
 			if (io->npages >= RS_MAX_SEGS)
 				return -EINVAL;
-			io->page[io->npages++] = nth_page(bv.bv_page, off >> PAGE_SHIFT);
+			io->page[io->npages++] =
+				roswap_nth_page(bv.bv_page, off >> PAGE_SHIFT);
 			off += PAGE_SIZE;
 		}
 		io->bytes += bv.bv_len;

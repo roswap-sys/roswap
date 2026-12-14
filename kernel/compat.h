@@ -4,6 +4,7 @@
 
 #include <linux/blk-mq.h>
 #include <linux/blkdev.h>
+#include <linux/mm.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
 #include <net/netlink.h>
@@ -15,6 +16,15 @@
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 11, 0)
 #define nla_strscpy(dst, nla, size) ((ssize_t)nla_strlcpy(dst, nla, size))
 #endif
+
+static inline struct page *roswap_nth_page(struct page *page, unsigned int n)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+	return page + n;
+#else
+	return nth_page(page, n);
+#endif
+}
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 17, 0) && !defined(GENHD_FL_NO_PART)
 #define GENHD_FL_NO_PART GENHD_FL_NO_PART_SCAN
