@@ -344,7 +344,11 @@ int rs_tcp_open(const struct sockaddr_in *dst, u16 node_id, u32 epoch,
 	if (ret)
 		return ret;
 	sock->sk->sk_sndtimeo = 10 * HZ;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	ret = kernel_connect(sock, (struct sockaddr_unsized *)dst, sizeof(*dst), 0);
+#else
 	ret = kernel_connect(sock, (struct sockaddr *)dst, sizeof(*dst), 0);
+#endif
 	if (ret)
 		goto err_sock;
 	sock->sk->sk_sndtimeo = 30 * HZ;
