@@ -67,21 +67,21 @@ fn init_roswapd_runtime(cfg: &Config) {
                 cfg.provider.token.clone(),
             );
             let registration = controller.map(|addr| {
-                register::spawn(
+                register::spawn(register::RegistrationConfig {
                     addr,
-                    cfg.provider.node_id,
-                    cfg.provider.node_epoch,
-                    cfg.provider.listen_addr.to_string(),
-                    runtime.exports(),
-                    roswap::genl::NodeHb {
+                    node_id: cfg.provider.node_id,
+                    epoch: cfg.provider.node_epoch,
+                    listen: cfg.provider.listen_addr.to_string(),
+                    chunks: runtime.exports(),
+                    hb: roswap::genl::NodeHb {
                         raddr: runtime.heartbeat.addr(),
                         rkey: runtime.heartbeat.rkey(),
                         boot_id: runtime.heartbeat.boot_id_lo(),
                     },
-                    cfg.provider.token.clone(),
-                    cfg.provider.tls(),
-                    Arc::clone(&stop),
-                )
+                    token: cfg.provider.token.clone(),
+                    tls: cfg.provider.tls(),
+                    stop: Arc::clone(&stop),
+                })
             });
             let run = runtime.run_until_stopped(Arc::clone(&stop));
             stop.store(true, Ordering::Relaxed);

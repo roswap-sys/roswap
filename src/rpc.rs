@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-use crate::auth::{self, TokenCheck, TlsFiles};
+use crate::auth::{self, TlsFiles, TokenCheck};
 use crate::proto::provider_service_server::{ProviderService, ProviderServiceServer};
 use crate::proto::{
     GetInfoRequest, GetInfoResponse, GetLinkStatsRequest, GetLinkStatsResponse,
@@ -158,7 +158,14 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_srv = Arc::clone(&stop);
         let server = tokio::spawn(async move {
-            serve_provider(addr, stop_srv, Front { api: None }, &TlsFiles::default(), "").await
+            serve_provider(
+                addr,
+                stop_srv,
+                Front { api: None },
+                &TlsFiles::default(),
+                "",
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         stop.store(true, Ordering::Relaxed);

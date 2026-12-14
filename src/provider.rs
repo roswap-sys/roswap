@@ -572,12 +572,9 @@ impl ProviderRuntime {
     }
 
     pub fn poll_and_handle_once(&mut self, timeout_ms: i32) -> io::Result<bool> {
-        let channel = self.channel.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                "provider has no rdma event channel",
-            )
-        })?;
+        let channel = self
+            .channel
+            .ok_or_else(|| io::Error::other("provider has no rdma event channel"))?;
         let fd = unsafe { (*channel.as_ptr()).fd };
         let mut pfd = sys::pollfd {
             fd,
@@ -662,7 +659,12 @@ impl ProviderRuntime {
             let rdma = self.rdma.as_ref().ok_or("rdma device is not open")?;
             let same_device =
                 unsafe { (*client_id.as_ptr()).verbs } == unsafe { (*rdma.pd().as_ptr()).context };
-            (rdma.pd(), rdma.shared_cq(), rdma.dev_name.clone(), same_device)
+            (
+                rdma.pd(),
+                rdma.shared_cq(),
+                rdma.dev_name.clone(),
+                same_device,
+            )
         };
         let screened = screen_private(
             pdata.as_ref(),
@@ -709,9 +711,7 @@ impl ProviderRuntime {
             sq_sig_all: 0,
         };
 
-        let rc = unsafe {
-            sys::rdma_create_qp(client_id.as_ptr(), pd.as_ptr(), &mut qp_attr)
-        };
+        let rc = unsafe { sys::rdma_create_qp(client_id.as_ptr(), pd.as_ptr(), &mut qp_attr) };
         if rc != 0 {
             return Err(format!(
                 "rdma_create_qp failed: {}",
@@ -804,11 +804,7 @@ fn control_bundle() -> (
     Arc<Mutex<Vec<ChunkExport>>>,
 ) {
     let (tx, rx) = mpsc::channel();
-    (
-        rx,
-        ProviderApi { tx },
-        Arc::new(Mutex::new(Vec::new())),
-    )
+    (rx, ProviderApi { tx }, Arc::new(Mutex::new(Vec::new())))
 }
 
 fn fresh_rkey(used: &mut HashSet<u32>) -> io::Result<u32> {
@@ -822,10 +818,7 @@ fn fresh_rkey(used: &mut HashSet<u32>) -> io::Result<u32> {
             return Ok(key);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::Other,
-        "could not allocate a tcp rkey",
-    ))
+    Err(io::Error::other("could not allocate a tcp rkey"))
 }
 
 #[derive(Debug)]

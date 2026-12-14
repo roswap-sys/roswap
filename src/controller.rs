@@ -4,8 +4,8 @@ use crate::genl::{is_already_exists, GenlClient, KernelEvent, NodeHb, NodeInfo};
 use crate::mapfile::{self, MapFile};
 use crate::proto::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::proto::{
-    CheckpointRequest, CheckpointResponse, ChunkDesc, CondemnRequest, CondemnResponse, DrainRequest,
-    DrainResponse, GetClusterRequest, GetClusterResponse, GrowRequest, GrowResponse,
+    CheckpointRequest, CheckpointResponse, ChunkDesc, CondemnRequest, CondemnResponse,
+    DrainRequest, DrainResponse, GetClusterRequest, GetClusterResponse, GrowRequest, GrowResponse,
     HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, NodeView, ReportChunksRequest,
     ReportChunksResponse,
 };

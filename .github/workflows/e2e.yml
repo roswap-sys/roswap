@@ -148,6 +148,7 @@ jobs:
       run: |
         bash .github/scripts/apt-install.sh \
           build-essential linux-headers-$(uname -r) python3 \
+          linux-modules-extra-$(uname -r) \
           libibverbs-dev librdmacm-dev protobuf-compiler
 
     - uses: Swatinem/rust-cache@v2

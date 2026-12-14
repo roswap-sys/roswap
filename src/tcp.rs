@@ -61,10 +61,7 @@ impl TcpMemory {
         if len == 0 {
             return Err(ST_IO);
         }
-        let regions = self
-            .regions
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
+        let regions = self.regions.lock().unwrap_or_else(|err| err.into_inner());
         for region in regions.iter() {
             if region.rkey != rkey || region.ptr.is_null() {
                 continue;
@@ -139,7 +136,8 @@ impl Drop for TcpServer {
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
-        let handles = std::mem::take(&mut *self.conns.lock().unwrap_or_else(|err| err.into_inner()));
+        let handles =
+            std::mem::take(&mut *self.conns.lock().unwrap_or_else(|err| err.into_inner()));
         for handle in handles {
             let _ = handle.join();
         }
@@ -231,11 +229,7 @@ pub fn serve_socket<S: Read + Write>(
                 let status = match memory.resolve(hdr.addr, hdr.rkey, hdr.len) {
                     Ok(dst) => {
                         unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                scratch.as_ptr(),
-                                dst,
-                                hdr.len as usize,
-                            );
+                            std::ptr::copy_nonoverlapping(scratch.as_ptr(), dst, hdr.len as usize);
                         }
                         ST_OK
                     }
@@ -378,12 +372,7 @@ fn write_full<S: Write>(sock: &mut S, buf: &[u8]) -> io::Result<()> {
     let mut off = 0;
     while off < buf.len() {
         match sock.write(&buf[off..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "short tcp write",
-                ))
-            }
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short tcp write")),
             Ok(n) => off += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
@@ -454,7 +443,7 @@ mod tests {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "rkey"));
         }
         if rsp.status != ST_OK {
-            return Err(io::Error::new(io::ErrorKind::Other, "tcp status"));
+            return Err(io::Error::other("tcp status"));
         }
         if op == OP_WRITE {
             return Ok(Vec::new());
@@ -490,14 +479,13 @@ mod tests {
             })
         };
         let mut client = TcpStream::connect(addr).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         let mut pdata = ConnPrivateData::new(QpPurpose::Bulk, 1, 1, 1);
         pdata.set_chunk_size_mb(1);
         let raw = unsafe {
-            std::slice::from_raw_parts(
-                &pdata as *const ConnPrivateData as *const u8,
-                48,
-            )
+            std::slice::from_raw_parts(&pdata as *const ConnPrivateData as *const u8, 48)
         };
         client.write_all(raw).unwrap();
         let mut status = [0u8; 4];

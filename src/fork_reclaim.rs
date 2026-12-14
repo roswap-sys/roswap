@@ -86,7 +86,9 @@ pub fn anonymous_ranges(maps: &str) -> Vec<MapRange> {
         if !perms.starts_with("rw") || !perms.contains('p') {
             continue;
         }
-        let Some(_offset) = parts.next() else { continue };
+        let Some(_offset) = parts.next() else {
+            continue;
+        };
         let Some(_dev) = parts.next() else { continue };
         let Some(inode) = parts.next() else { continue };
         if inode != "0" {
@@ -147,8 +149,8 @@ pub fn run(cfg: ForkReclaimConfig, stop: std::sync::Arc<AtomicBool>) {
 
 fn reclaim_once(target: &str, advice: c_int) -> io::Result<()> {
     for pid in target_pids(target)? {
-        let children = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
-            .unwrap_or_default();
+        let children =
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).unwrap_or_default();
         for child in parse_children(&children) {
             if let Err(err) = advise_pid(child, advice) {
                 log::debug!("fork reclaim pid {child}: {err}");
@@ -170,10 +172,16 @@ fn target_pids(target: &str) -> io::Result<Vec<i32>> {
         let ent = ent?;
         let name = ent.file_name();
         let Some(text) = name.to_str() else { continue };
-        let Ok(pid) = text.parse::<i32>() else { continue };
+        let Ok(pid) = text.parse::<i32>() else {
+            continue;
+        };
         let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
         let comm = comm.trim();
-        let want = if target.len() > 15 { &target[..15] } else { target };
+        let want = if target.len() > 15 {
+            &target[..15]
+        } else {
+            target
+        };
         if comm == want {
             pids.push(pid);
         }

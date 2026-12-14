@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-use roswap::auth::{self, TokenSend, TlsFiles};
+use roswap::auth::{self, TlsFiles, TokenSend};
 use roswap::genl::GenlClient;
 use roswap::proto::cluster_service_client::ClusterServiceClient;
 use roswap::proto::provider_service_client::ProviderServiceClient;
@@ -77,7 +77,11 @@ fn kernel_status() -> io::Result<()> {
             out,
             "capacity {} MiB protection {} rebuild {} MiB/s map_epoch {}",
             stats.capacity_mb,
-            if stats.protection == 1 { "replica2" } else { "single" },
+            if stats.protection == 1 {
+                "replica2"
+            } else {
+                "single"
+            },
             stats.rebuild_mbps,
             stats.map_epoch
         )?;
@@ -403,8 +407,9 @@ async fn open_channel(addr: &str) -> io::Result<Channel> {
 
 async fn cluster_client(
     addr: &str,
-) -> io::Result<ClusterServiceClient<tonic::service::interceptor::InterceptedService<Channel, TokenSend>>>
-{
+) -> io::Result<
+    ClusterServiceClient<tonic::service::interceptor::InterceptedService<Channel, TokenSend>>,
+> {
     let channel = open_channel(addr).await?;
     let token = env::var("ROSWAP_TOKEN").unwrap_or_default();
     Ok(ClusterServiceClient::with_interceptor(
@@ -415,8 +420,9 @@ async fn cluster_client(
 
 async fn provider_client(
     addr: &str,
-) -> io::Result<ProviderServiceClient<tonic::service::interceptor::InterceptedService<Channel, TokenSend>>>
-{
+) -> io::Result<
+    ProviderServiceClient<tonic::service::interceptor::InterceptedService<Channel, TokenSend>>,
+> {
     let channel = open_channel(addr).await?;
     let token = env::var("ROSWAP_TOKEN").unwrap_or_default();
     Ok(ProviderServiceClient::with_interceptor(

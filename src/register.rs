@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-use crate::auth::{self, TokenSend, TlsFiles};
+use crate::auth::{self, TlsFiles, TokenSend};
 use crate::controller::ChunkReport;
 use crate::genl::NodeHb;
 use crate::proto::cluster_service_client::ClusterServiceClient;
@@ -13,17 +13,19 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tonic::Request;
 
-pub fn spawn(
-    addr: SocketAddr,
-    node_id: u16,
-    epoch: u32,
-    listen: String,
-    chunks: Arc<Mutex<Vec<ChunkExport>>>,
-    hb: NodeHb,
-    token: String,
-    tls: TlsFiles,
-    stop: Arc<AtomicBool>,
-) -> JoinHandle<()> {
+pub struct RegistrationConfig {
+    pub addr: SocketAddr,
+    pub node_id: u16,
+    pub epoch: u32,
+    pub listen: String,
+    pub chunks: Arc<Mutex<Vec<ChunkExport>>>,
+    pub hb: NodeHb,
+    pub token: String,
+    pub tls: TlsFiles,
+    pub stop: Arc<AtomicBool>,
+}
+
+pub fn spawn(config: RegistrationConfig) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -36,9 +38,7 @@ pub fn spawn(
                 return;
             }
         };
-        rt.block_on(register_loop(
-            addr, node_id, epoch, listen, chunks, hb, token, tls, stop,
-        ));
+        rt.block_on(register_loop(config));
     })
 }
 
@@ -95,67 +95,44 @@ fn reports(chunks: &Mutex<Vec<ChunkExport>>) -> Vec<ChunkReport> {
         .collect()
 }
 
-async fn register_loop(
-    addr: SocketAddr,
-    node_id: u16,
-    epoch: u32,
-    listen: String,
-    chunks: Arc<Mutex<Vec<ChunkExport>>>,
-    hb: NodeHb,
-    token: String,
-    tls: TlsFiles,
-    stop: Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::Relaxed) {
-        if let Err(err) = one_session(
-            addr,
-            node_id,
-            epoch,
-            &listen,
-            &chunks,
-            hb,
-            &token,
-            &tls,
-            &stop,
-        )
-        .await
-        {
+async fn register_loop(config: RegistrationConfig) {
+    while !config.stop.load(Ordering::Relaxed) {
+        if let Err(err) = one_session(&config).await {
             warn!("controller registration failed: {err}");
         }
-        if wait_stop(&stop, Duration::from_secs(1)).await {
+        if wait_stop(&config.stop, Duration::from_secs(1)).await {
             break;
         }
     }
 }
 
 async fn one_session(
-    addr: SocketAddr,
-    node_id: u16,
-    epoch: u32,
-    listen: &str,
-    chunks: &Mutex<Vec<ChunkExport>>,
-    hb: NodeHb,
-    token: &str,
-    tls: &TlsFiles,
-    stop: &AtomicBool,
+    config: &RegistrationConfig,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let channel = auth::connect(addr, tls).await?;
-    let mut client =
-        ClusterServiceClient::with_interceptor(channel, TokenSend(std::sync::Arc::from(token)));
+    let channel = auth::connect(config.addr, &config.tls).await?;
+    let mut client = ClusterServiceClient::with_interceptor(
+        channel,
+        TokenSend(std::sync::Arc::from(config.token.as_str())),
+    );
     client
-        .join(Request::new(join_request(node_id, epoch, listen, hb)))
+        .join(Request::new(join_request(
+            config.node_id,
+            config.epoch,
+            &config.listen,
+            config.hb,
+        )))
         .await?;
-    while !stop.load(Ordering::Relaxed) {
+    while !config.stop.load(Ordering::Relaxed) {
         client
             .heartbeat(Request::new(heartbeat_request(
-                node_id,
-                epoch,
-                listen,
-                &reports(chunks),
-                hb,
+                config.node_id,
+                config.epoch,
+                &config.listen,
+                &reports(&config.chunks),
+                config.hb,
             )))
             .await?;
-        if wait_stop(stop, Duration::from_secs(1)).await {
+        if wait_stop(&config.stop, Duration::from_secs(1)).await {
             break;
         }
     }
@@ -281,7 +258,9 @@ mod tests {
             &self,
             _request: tonic::Request<crate::proto::CheckpointRequest>,
         ) -> Result<Response<crate::proto::CheckpointResponse>, Status> {
-            Ok(Response::new(crate::proto::CheckpointResponse { map_epoch: 0 }))
+            Ok(Response::new(crate::proto::CheckpointResponse {
+                map_epoch: 0,
+            }))
         }
     }
 
@@ -320,17 +299,17 @@ mod tests {
             boot_id: 7,
         };
         let worker = tokio::spawn(async move {
-            register_loop(
+            register_loop(RegistrationConfig {
                 addr,
-                3,
-                1,
-                "10.0.0.3:18515".to_string(),
-                Arc::new(Mutex::new(Vec::new())),
+                node_id: 3,
+                epoch: 1,
+                listen: "10.0.0.3:18515".to_string(),
+                chunks: Arc::new(Mutex::new(Vec::new())),
                 hb,
-                String::new(),
-                TlsFiles::default(),
-                stop_reg,
-            )
+                token: String::new(),
+                tls: TlsFiles::default(),
+                stop: stop_reg,
+            })
             .await;
         });
         tokio::time::sleep(Duration::from_millis(200)).await;
