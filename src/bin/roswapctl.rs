@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0
+use roswap::auth::{self, TokenSend, TlsFiles};
 use roswap::genl::GenlClient;
 use roswap::proto::cluster_service_client::ClusterServiceClient;
-use roswap::proto::GetClusterRequest;
+use roswap::proto::provider_service_client::ProviderServiceClient;
+use roswap::proto::{
+    CondemnRequest, DrainRequest, GetClusterRequest, GetLinkStatsRequest, GrowRequest,
+    ReleaseChunksRequest, SetContributionRequest, WipeRequest,
+};
 use std::env;
 use std::io::{self, Write};
 use std::process;
+use std::sync::Arc;
+use tonic::transport::Channel;
 use tonic::Request;
 
 fn main() {
@@ -12,26 +19,16 @@ fn main() {
     let cmd = args.next();
     let result = match cmd.as_deref() {
         Some("status") => kernel_status(),
-        Some("cluster") => {
-            let mut json = false;
-            let mut addr = None;
-            for arg in args {
-                if arg == "--json" {
-                    json = true;
-                } else if addr.is_none() {
-                    addr = Some(arg);
-                } else {
-                    eprintln!(
-                        "Usage: roswapctl status | roswapctl cluster [--json] [http://host:port]"
-                    );
-                    process::exit(2);
-                }
-            }
-            let addr = addr.unwrap_or_else(|| "http://127.0.0.1:12221".to_string());
-            cluster_status(&normalize_http(&addr), json)
-        }
+        Some("cluster") => cluster_command(args),
+        Some("condemn") => node_command(args, true),
+        Some("drain") => node_command(args, false),
+        Some("grow") => grow_command(args),
+        Some("contribute") => contribute_command(args),
+        Some("release") => release_command(args),
+        Some("wipe") => wipe_command(args),
+        Some("links") => links_command(args),
         _ => {
-            eprintln!("Usage: roswapctl status | roswapctl cluster [--json] [http://host:port]");
+            usage();
             process::exit(2);
         }
     };
@@ -65,6 +62,31 @@ fn kernel_status() -> io::Result<()> {
         stats.rebuilt_pages,
         stats.rebuild_failed
     )?;
+    if stats.remote_extents > 0 {
+        let pct = u64::from(stats.bound_extents) * 100 / u64::from(stats.remote_extents);
+        writeln!(
+            out,
+            "remote used {} / {} MiB ({pct}%){}",
+            stats.bound_extents,
+            stats.remote_extents,
+            if pct >= 90 { " WARN" } else { "" }
+        )?;
+    }
+    if stats.capacity_mb > 0 {
+        writeln!(
+            out,
+            "capacity {} MiB protection {} rebuild {} MiB/s map_epoch {}",
+            stats.capacity_mb,
+            if stats.protection == 1 { "replica2" } else { "single" },
+            stats.rebuild_mbps,
+            stats.map_epoch
+        )?;
+    }
+    if stats.degraded_slots > 0 && stats.rebuild_mbps > 0 {
+        let bytes = u64::from(stats.degraded_slots) * 4096;
+        let per_sec = u64::from(stats.rebuild_mbps) * 1024 * 1024;
+        writeln!(out, "rebuild_eta {}s", bytes / per_sec)?;
+    }
     for node in &stats.nodes {
         let name = match node.state {
             1 => "suspect",
@@ -95,7 +117,7 @@ fn cluster_status(addr: &str, json: bool) -> io::Result<()> {
         .enable_time()
         .build()?;
     rt.block_on(async {
-        let mut client = ClusterServiceClient::connect(addr.to_string()).await?;
+        let mut client = cluster_client(addr).await?;
         let response = client
             .get_cluster(Request::new(GetClusterRequest {}))
             .await?
@@ -159,6 +181,251 @@ fn cluster_status(addr: &str, json: bool) -> io::Result<()> {
     .map_err(|err| io::Error::other(err.to_string()))
 }
 
+fn usage() {
+    eprintln!(
+        "Usage:\n  \
+         roswapctl status\n  \
+         roswapctl cluster [--json] [host:port]\n  \
+         roswapctl condemn <node> [host:port]\n  \
+         roswapctl drain <node> [--force] [host:port]\n  \
+         roswapctl grow <capacity_mb> [host:port]\n  \
+         roswapctl contribute <provider:port> <num_chunks>\n  \
+         roswapctl release <provider:port> <gid>...\n  \
+         roswapctl wipe <provider:port>\n  \
+         roswapctl links <provider:port>\n\
+         ROSWAP_TOKEN selects the shared token. ROSWAP_TLS_CA, ROSWAP_TLS_CERT,\n\
+         ROSWAP_TLS_KEY and ROSWAP_TLS_NAME select TLS."
+    );
+}
+
+fn cluster_command(args: impl Iterator<Item = String>) -> io::Result<()> {
+    let mut json = false;
+    let mut addr = None;
+    for arg in args {
+        if arg == "--json" {
+            json = true;
+        } else if addr.is_none() {
+            addr = Some(arg);
+        } else {
+            usage();
+            process::exit(2);
+        }
+    }
+    let addr = addr.unwrap_or_else(|| "127.0.0.1:12221".to_string());
+    cluster_status(&addr, json)
+}
+
+fn node_command(args: impl Iterator<Item = String>, condemn: bool) -> io::Result<()> {
+    let args: Vec<String> = args.collect();
+    let mut force = false;
+    let mut words = Vec::new();
+    for arg in args {
+        if arg == "--force" {
+            force = true;
+        } else {
+            words.push(arg);
+        }
+    }
+    let node: u32 = words
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing node id"))?
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "node id"))?;
+    let addr = words
+        .get(1)
+        .cloned()
+        .unwrap_or_else(|| "127.0.0.1:12221".to_string());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let mut client = cluster_client(&addr).await?;
+        if condemn {
+            client
+                .condemn(Request::new(CondemnRequest { node_id: node }))
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            println!("condemned {node}");
+        } else {
+            client
+                .drain(Request::new(DrainRequest {
+                    node_id: node,
+                    force,
+                }))
+                .await
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            println!("draining {node}");
+        }
+        Ok(())
+    })
+}
+
+fn grow_command(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let mb: u32 = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing capacity_mb"))?
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "capacity_mb"))?;
+    let addr = args.next().unwrap_or_else(|| "127.0.0.1:12221".to_string());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let mut client = cluster_client(&addr).await?;
+        let grown = client
+            .grow(Request::new(GrowRequest { capacity_mb: mb }))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?
+            .into_inner();
+        println!("capacity {} MiB", grown.capacity_mb);
+        Ok(())
+    })
+}
+
+fn contribute_command(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let addr = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing provider address"))?;
+    let total: u32 = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing num_chunks"))?
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "num_chunks"))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let mut client = provider_client(&addr).await?;
+        let reply = client
+            .set_contribution(Request::new(SetContributionRequest { num_chunks: total }))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?
+            .into_inner();
+        println!("chunks {}", reply.num_chunks);
+        Ok(())
+    })
+}
+
+fn release_command(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let addr = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing provider address"))?;
+    let mut gids = Vec::new();
+    for arg in args {
+        gids.push(
+            arg.parse::<u32>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "gid"))?,
+        );
+    }
+    if gids.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing gid"));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let mut client = provider_client(&addr).await?;
+        client
+            .release_chunks(Request::new(ReleaseChunksRequest { gids }))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        println!("released");
+        Ok(())
+    })
+}
+
+fn wipe_command(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let addr = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing provider address"))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let mut client = provider_client(&addr).await?;
+        client
+            .wipe(Request::new(WipeRequest {}))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        println!("wiped");
+        Ok(())
+    })
+}
+
+fn links_command(mut args: impl Iterator<Item = String>) -> io::Result<()> {
+    let addr = args
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing provider address"))?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(async {
+        let mut client = provider_client(&addr).await?;
+        let stats = client
+            .get_link_stats(Request::new(GetLinkStatsRequest {}))
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?
+            .into_inner();
+        println!(
+            "transport {} connections {} chunks {}",
+            stats.transport, stats.connections, stats.chunks
+        );
+        Ok(())
+    })
+}
+
+fn tls_from_env() -> TlsFiles {
+    TlsFiles {
+        cert: env::var_os("ROSWAP_TLS_CERT").map(Into::into),
+        key: env::var_os("ROSWAP_TLS_KEY").map(Into::into),
+        ca: env::var_os("ROSWAP_TLS_CA").map(Into::into),
+        name: env::var("ROSWAP_TLS_NAME").unwrap_or_else(|_| "roswap".to_string()),
+    }
+}
+
+fn socket_from(addr: &str) -> io::Result<std::net::SocketAddr> {
+    let bare = addr
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    bare.parse()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("address: {err}")))
+}
+
+async fn open_channel(addr: &str) -> io::Result<Channel> {
+    auth::connect(socket_from(addr)?, &tls_from_env()).await
+}
+
+async fn cluster_client(
+    addr: &str,
+) -> io::Result<ClusterServiceClient<tonic::service::interceptor::InterceptedService<Channel, TokenSend>>>
+{
+    let channel = open_channel(addr).await?;
+    let token = env::var("ROSWAP_TOKEN").unwrap_or_default();
+    Ok(ClusterServiceClient::with_interceptor(
+        channel,
+        TokenSend(Arc::from(token)),
+    ))
+}
+
+async fn provider_client(
+    addr: &str,
+) -> io::Result<ProviderServiceClient<tonic::service::interceptor::InterceptedService<Channel, TokenSend>>>
+{
+    let channel = open_channel(addr).await?;
+    let token = env::var("ROSWAP_TOKEN").unwrap_or_default();
+    Ok(ProviderServiceClient::with_interceptor(
+        channel,
+        TokenSend(Arc::from(token)),
+    ))
+}
+
+#[cfg(test)]
 fn normalize_http(addr: &str) -> String {
     if addr.starts_with("http://") || addr.starts_with("https://") {
         addr.to_string()

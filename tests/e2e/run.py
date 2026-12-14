@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import platform
 import sys
 import traceback
@@ -13,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cluster import Cluster
-from env import E2EError, dmesg_text, ensure_tmpfs, setup_rxe
+from env import E2EError, dmesg_text, ensure_tmpfs, setup_rxe, setup_siw
 from scenarios import SCENARIOS, run_named
 
 
@@ -22,21 +23,34 @@ def main() -> int:
     parser.add_argument("scenario", nargs="?", choices=[*SCENARIOS, "all"])
     parser.add_argument("--vm-out", type=Path)
     parser.add_argument("--setup-rxe", action="store_true")
+    parser.add_argument("--setup-siw", action="store_true")
     parser.add_argument("--rxe-count", type=int, default=1)
+    parser.add_argument("--link", choices=("rxe", "siw"), default=os.environ.get("ROSWAP_E2E_LINK", "rxe"))
     args = parser.parse_args()
     if args.setup_rxe:
         setup_rxe(max(args.rxe_count, 1))
+        return 0
+    if args.setup_siw:
+        setup_siw()
         return 0
     names = list(SCENARIOS) if args.scenario in (None, "all") else [args.scenario]
     if args.vm_out is not None:
         return vm_main(args.vm_out, names)
     if args.scenario is None:
         parser.error("scenario is required outside a VM")
-    setup_rxe(1)
+    prepare_link(args.link)
     for name in names:
         if not run_one(name, Path("/tmp/roswap-e2e") / name):
             return 1
     return 0
+
+
+def prepare_link(kind: str) -> None:
+    if kind == "siw":
+        os.environ.setdefault("ROSWAP_E2E_DEV", "siw0")
+        setup_siw()
+        return
+    setup_rxe(1)
 
 
 def vm_main(out: Path, names: list[str]) -> int:

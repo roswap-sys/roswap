@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
+use crate::auth::{server as auth_server, TokenCheck};
 use crate::genl::{is_already_exists, GenlClient, KernelEvent, NodeHb, NodeInfo};
+use crate::mapfile::{self, MapFile};
 use crate::proto::cluster_service_server::{ClusterService, ClusterServiceServer};
 use crate::proto::{
-    ChunkDesc, GetClusterRequest, GetClusterResponse, HeartbeatRequest, HeartbeatResponse,
-    JoinRequest, JoinResponse, NodeView, ReportChunksRequest, ReportChunksResponse,
+    CheckpointRequest, CheckpointResponse, ChunkDesc, CondemnRequest, CondemnResponse, DrainRequest,
+    DrainResponse, GetClusterRequest, GetClusterResponse, GrowRequest, GrowResponse,
+    HeartbeatRequest, HeartbeatResponse, JoinRequest, JoinResponse, NodeView, ReportChunksRequest,
+    ReportChunksResponse,
 };
 use log::{info, warn};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
 
 use crate::config::ControllerConfig;
+use crate::fork_reclaim;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChunkReport {
@@ -123,6 +128,15 @@ impl Registry {
 
     pub fn condemned(&self, node_id: u16) -> bool {
         self.nodes.get(&node_id).is_some_and(|node| node.condemned)
+    }
+
+    /// Marks a node dead even when a majority is only suspect.
+    pub fn force_condemn(&mut self, node_id: u16) -> bool {
+        let Some(node) = self.nodes.get_mut(&node_id) else {
+            return false;
+        };
+        condemn(node);
+        true
     }
 
     pub fn heartbeat_of(&self, node_id: u16) -> Option<NodeHb> {
@@ -492,6 +506,8 @@ pub trait KernelControl: Send {
     ) -> io::Result<()>;
     fn node_set_state(&mut self, node_id: u16, state: u32) -> io::Result<()>;
     fn chunk_retire(&mut self, node_id: u16, gid: u32) -> io::Result<()>;
+    fn protection(&mut self) -> io::Result<u32>;
+    fn grow(&mut self, capacity_mb: u32) -> io::Result<()>;
 }
 
 impl KernelControl for GenlClient {
@@ -529,6 +545,14 @@ impl KernelControl for GenlClient {
     fn chunk_retire(&mut self, node_id: u16, gid: u32) -> io::Result<()> {
         GenlClient::chunk_retire(self, node_id, gid)
     }
+
+    fn protection(&mut self) -> io::Result<u32> {
+        Ok(self.stats()?.protection)
+    }
+
+    fn grow(&mut self, capacity_mb: u32) -> io::Result<()> {
+        GenlClient::grow(self, capacity_mb)
+    }
 }
 
 pub struct Controller<K: KernelControl = GenlClient> {
@@ -552,6 +576,32 @@ impl<K: KernelControl> Controller<K> {
 
     pub fn set_dead_after_s(&mut self, secs: u64) {
         self.registry.set_dead_after_s(secs);
+    }
+
+    pub fn condemn(&mut self, node_id: u16) -> io::Result<()> {
+        self.force_dead(node_id, true)
+    }
+
+    pub fn drain(&mut self, node_id: u16, force: bool) -> io::Result<()> {
+        self.force_dead(node_id, force)
+    }
+
+    pub fn grow_capacity(&mut self, capacity_mb: u32) -> io::Result<()> {
+        self.kernel.grow(capacity_mb)
+    }
+
+    fn force_dead(&mut self, node_id: u16, force_single: bool) -> io::Result<()> {
+        let protection = self.kernel.protection()?;
+        if protection == 0 && !force_single {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "single protection has one copy; pass force",
+            ));
+        }
+        if !self.registry.force_condemn(node_id) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "unknown node"));
+        }
+        self.sync_kernel()
     }
 
     pub fn join(&mut self, node_id: u16, epoch: u32, listen: &str, hb: Option<NodeHb>) {
@@ -630,7 +680,7 @@ impl<K: KernelControl> Controller<K> {
                 self.registry.note_kernel(node_id, state, boot_id, now_ms());
                 self.sync_kernel()
             }
-            KernelEvent::DataLost { .. } => Ok(()),
+            KernelEvent::DataLost { .. } | KernelEvent::ChunkLow { .. } => Ok(()),
         }
     }
 
@@ -642,6 +692,7 @@ impl<K: KernelControl> Controller<K> {
 
 struct Svc<K: KernelControl> {
     controller: Arc<Mutex<Controller<K>>>,
+    map_path: Option<std::path::PathBuf>,
 }
 
 fn chunks_from(descs: &[ChunkDesc]) -> Vec<ChunkReport> {
@@ -718,6 +769,71 @@ impl<K: KernelControl + 'static> ClusterService for Svc<K> {
             .views();
         Ok(Response::new(GetClusterResponse { nodes: views }))
     }
+
+    async fn condemn(
+        &self,
+        request: Request<CondemnRequest>,
+    ) -> Result<Response<CondemnResponse>, Status> {
+        let node_id = node_arg(request.into_inner().node_id)?;
+        self.controller
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .condemn(node_id)
+            .map_err(status_from)?;
+        Ok(Response::new(CondemnResponse {}))
+    }
+
+    async fn drain(
+        &self,
+        request: Request<DrainRequest>,
+    ) -> Result<Response<DrainResponse>, Status> {
+        let req = request.into_inner();
+        let node_id = node_arg(req.node_id)?;
+        self.controller
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .drain(node_id, req.force)
+            .map_err(status_from)?;
+        Ok(Response::new(DrainResponse {}))
+    }
+
+    async fn grow(&self, request: Request<GrowRequest>) -> Result<Response<GrowResponse>, Status> {
+        let capacity_mb = request.into_inner().capacity_mb;
+        self.controller
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .grow_capacity(capacity_mb)
+            .map_err(status_from)?;
+        Ok(Response::new(GrowResponse { capacity_mb }))
+    }
+
+    async fn checkpoint(
+        &self,
+        _request: Request<CheckpointRequest>,
+    ) -> Result<Response<CheckpointResponse>, Status> {
+        let Some(path) = self.map_path.clone() else {
+            return Err(Status::failed_precondition("map_path is unset"));
+        };
+        let mut kernel = GenlClient::open().map_err(status_from)?;
+        let file = mapfile::export(&mut kernel).map_err(status_from)?;
+        file.store(&path).map_err(status_from)?;
+        let epoch = kernel.stats().map(|stats| stats.map_epoch).unwrap_or(0);
+        Ok(Response::new(CheckpointResponse { map_epoch: epoch }))
+    }
+}
+
+fn node_arg(node_id: u32) -> Result<u16, Status> {
+    u16::try_from(node_id).map_err(|_| Status::invalid_argument("node_id"))
+}
+
+fn status_from(err: io::Error) -> Status {
+    let code = match err.kind() {
+        io::ErrorKind::NotFound => tonic::Code::NotFound,
+        io::ErrorKind::PermissionDenied => tonic::Code::FailedPrecondition,
+        io::ErrorKind::InvalidInput => tonic::Code::InvalidArgument,
+        _ => tonic::Code::Unavailable,
+    };
+    Status::new(code, err.to_string())
 }
 
 impl<K: KernelControl> Svc<K> {
@@ -759,6 +875,13 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn run(cfg: &ControllerConfig, stop: Arc<AtomicBool>) -> io::Result<()> {
+    if let Some(reclaim) = &cfg.fork_reclaim {
+        reclaim.validate()?;
+    }
+    let reclaim = cfg.fork_reclaim.clone().map(|reclaim| {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || fork_reclaim::run(reclaim, stop))
+    });
     let controller = Arc::new(Mutex::new(Controller::<GenlClient>::open()?));
     controller
         .lock()
@@ -783,18 +906,125 @@ pub fn run(cfg: &ControllerConfig, stop: Arc<AtomicBool>) -> io::Result<()> {
         .enable_time()
         .build()?;
     let service = Arc::clone(&controller);
-    let result = rt.block_on(async {
-        tonic::transport::Server::builder()
-            .add_service(ClusterServiceServer::new(Svc {
-                controller: service,
-            }))
-            .serve_with_shutdown(cfg.listen_addr, wait_stop(stop))
-            .await
+    let map_path = cfg.map_path.clone();
+    let mapper = map_path.clone().map(|path| {
+        let stop = Arc::clone(&stop);
+        thread::spawn(move || map_loop(path, stop))
     });
+    if map_path.is_none() {
+        mapfile::mark_ready();
+    }
+    let check = TokenCheck(Arc::<str>::from(cfg.token.clone()));
+    let listen = cfg.listen_addr;
+    let server_stop = Arc::clone(&stop);
+    let result = rt.block_on(async move {
+        auth_server(&cfg.tls())?
+            .add_service(ClusterServiceServer::with_interceptor(
+                Svc {
+                    controller: service,
+                    map_path,
+                },
+                check,
+            ))
+            .serve_with_shutdown(listen, wait_stop(server_stop))
+            .await
+            .map_err(io::Error::other)
+    });
+    stop.store(true, Ordering::Relaxed);
     halt.store(true, Ordering::Relaxed);
     let _ = events.join();
     let _ = eval.join();
-    result.map_err(io::Error::other)
+    if let Some(mapper) = mapper {
+        let _ = mapper.join();
+    }
+    if let Some(reclaim) = reclaim {
+        let _ = reclaim.join();
+    }
+    result
+}
+
+fn map_loop(path: std::path::PathBuf, stop: Arc<AtomicBool>) {
+    let _ = std::fs::remove_file("/run/roswap/map.ready");
+    let mut restored = false;
+    let mut last = u64::MAX;
+    while !stop.load(Ordering::Relaxed) {
+        if let Err(err) = map_once(&path, &mut restored, &mut last) {
+            if err.raw_os_error() != Some(2) {
+                warn!("map checkpoint: {err}");
+            }
+        }
+        for _ in 0..10 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    if restored {
+        last = u64::MAX;
+        if let Err(err) = map_once(&path, &mut restored, &mut last) {
+            warn!("final map checkpoint: {err}");
+        }
+    }
+}
+
+fn map_once(path: &std::path::Path, restored: &mut bool, last: &mut u64) -> io::Result<()> {
+    let mut kernel = GenlClient::open()?;
+    let stats = kernel.stats()?;
+    if !*restored {
+        match MapFile::load(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                *restored = true;
+                mapfile::mark_ready();
+            }
+            Err(err) => return Err(err),
+            Ok(file) => {
+                let same = stats.used_slots == 0
+                    && stats.nr_slots == file.nr_slots
+                    && stats.protection == file.prot
+                    && stats.capacity_mb == file.capacity_mb;
+                if same {
+                    match mapfile::import(&mut kernel, &file) {
+                        Ok(()) => {
+                            info!(
+                                "restored {} extents from {}",
+                                file.records.len() / mapfile::REC,
+                                path.display()
+                            );
+                            *restored = true;
+                            mapfile::mark_ready();
+                        }
+                        Err(err) if err.raw_os_error() == Some(2) => return Ok(()),
+                        Err(err) => return Err(err),
+                    }
+                } else if stats.used_slots > 0 || stats.nr_slots != file.nr_slots {
+                    warn!("leaving the on-disk map in place; the live device does not match it");
+                    *restored = true;
+                    mapfile::mark_ready();
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    if !*restored {
+        return Ok(());
+    }
+    let fresh = kernel.stats()?;
+    if fresh.map_epoch == *last {
+        return Ok(());
+    }
+    let file = mapfile::export(&mut kernel)?;
+    if file.records.is_empty() && *last == u64::MAX {
+        if let Ok(existing) = MapFile::load(path) {
+            if !existing.records.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    file.store(path)?;
+    *last = fresh.map_epoch;
+    Ok(())
 }
 
 fn event_loop(controller: Arc<Mutex<Controller>>, stop: Arc<AtomicBool>, halt: Arc<AtomicBool>) {
@@ -830,6 +1060,9 @@ fn event_loop(controller: Arc<Mutex<Controller>>, stop: Arc<AtomicBool>, halt: A
                 }
                 Ok(Some(KernelEvent::DataLost { node_id, lost })) => {
                     warn!("node {node_id} lost {lost} pages");
+                }
+                Ok(Some(KernelEvent::ChunkLow { free_pct })) => {
+                    warn!("remote free extents at {free_pct}%");
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1078,6 +1311,7 @@ mod tests {
         let controller = Arc::new(Mutex::new(Controller::open().expect("netlink socket")));
         let svc = Svc {
             controller: Arc::clone(&controller),
+            map_path: None,
         };
         svc.join(Request::new(JoinRequest {
             node_id: 4,
@@ -1209,6 +1443,16 @@ mod tests {
         assert!(half.condemned(1));
         assert!(!half.condemned(2));
 
+        let mut forced = Registry::default();
+        live(&mut forced, 1, 1, 1);
+        live(&mut forced, 2, 1, 1);
+        suspect(&mut forced, 1, 0);
+        suspect(&mut forced, 2, 0);
+        forced.evaluate(10_000);
+        assert!(forced.force_condemn(1));
+        assert!(forced.condemned(1));
+        assert!(!forced.force_condemn(9));
+
         let mut alone = Registry::default();
         live(&mut alone, 1, 1, 1);
         suspect(&mut alone, 1, 0);
@@ -1331,6 +1575,7 @@ mod tests {
         add_errno: Option<i32>,
         update_errno: Option<i32>,
         state_errno: Option<i32>,
+        protection: u32,
     }
 
     impl KernelControl for Scripted {
@@ -1382,6 +1627,15 @@ mod tests {
 
         fn chunk_retire(&mut self, node_id: u16, gid: u32) -> io::Result<()> {
             self.log.push(format!("retire {node_id} {gid}"));
+            Ok(())
+        }
+
+        fn protection(&mut self) -> io::Result<u32> {
+            Ok(self.protection)
+        }
+
+        fn grow(&mut self, capacity_mb: u32) -> io::Result<()> {
+            self.log.push(format!("grow {capacity_mb}"));
             Ok(())
         }
     }

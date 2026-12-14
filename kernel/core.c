@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/highmem.h>
 #include <linux/hrtimer.h>
+#include <linux/mm.h>
 #include <linux/inet.h>
 #include <linux/inetdevice.h>
 #include <linux/init.h>
@@ -22,6 +23,7 @@
 
 #include "compat.h"
 #include "roswap.h"
+#include "xport.h"
 
 static char *server;
 module_param(server, charp, 0444);
@@ -84,6 +86,55 @@ module_param(rebuild_mbps, uint, 0644);
 MODULE_PARM_DESC(rebuild_mbps, "replica2 background rebuild limit in MiB/s, 0 pauses it");
 module_param(rebuild_depth, uint, 0444);
 MODULE_PARM_DESC(rebuild_depth, "replica2 background rebuild copies in flight");
+static uint post_batch = 1;
+module_param(post_batch, uint, 0644);
+MODULE_PARM_DESC(post_batch, "chain direct writes per QP into one post with only the tail signaled");
+static uint sge_limit;
+module_param(sge_limit, uint, 0644);
+MODULE_PARM_DESC(sge_limit, "cap SGEs per WR below the device limit on the next connect (0 = device limit)");
+static uint low_watermark_pct = 10;
+module_param(low_watermark_pct, uint, 0644);
+MODULE_PARM_DESC(low_watermark_pct, "free remote extent percent that raises a chunk-low event, 0 disables it");
+static char *transport = "rdma";
+module_param(transport, charp, 0444);
+MODULE_PARM_DESC(transport, "rdma (RoCE, Soft-RoCE, siw) or tcp");
+
+enum {
+	RS_XPORT_RDMA = 0,
+	RS_XPORT_TCP = 1,
+};
+static int rs_xport_kind = RS_XPORT_RDMA;
+
+/* RDMA stays a direct call. TCP is the other side of the same post/done/fault interface. */
+static bool rs_xport_rdma(void)
+{
+	return rs_xport_kind == RS_XPORT_RDMA;
+}
+static atomic_t rs_low_latched;
+static unsigned long rs_cap_stamp;
+
+static void rs_capacity_check(void)
+{
+	unsigned long now = jiffies, last = READ_ONCE(rs_cap_stamp);
+	uint mark = READ_ONCE(low_watermark_pct);
+	struct rs_map_stats st;
+	u32 pct;
+
+	if (!mark || time_before(now, last + msecs_to_jiffies(100)) ||
+	    cmpxchg(&rs_cap_stamp, last, now) != last)
+		return;
+	rs_map_stats(&st);
+	if (!st.remote_extents)
+		return;
+	pct = (u32)((u64)(st.remote_extents - st.bound_extents) * 100 /
+		    st.remote_extents);
+	if (pct < mark) {
+		if (!atomic_xchg(&rs_low_latched, 1))
+			rs_genl_chunk_low(pct);
+	} else if (pct >= 2 * mark) {
+		atomic_set(&rs_low_latched, 0);
+	}
+}
 
 struct rs_dev {
 	struct ib_device *ibdev;
@@ -91,6 +142,9 @@ struct rs_dev {
 	struct sockaddr_in src;
 	int numa;
 	int send_depth;
+	/* RS_MAX_SEGS pages that absorb RDMA READs of pages a range skips. */
+	struct page *scratch;
+	u64 scratch_dma;
 };
 
 struct rs_bounce_pool {
@@ -137,6 +191,8 @@ struct rs_qp {
 	u16 cpu;
 	u8 set;
 	u8 purpose;
+	u8 max_sge;
+	void __rcu *tcp;
 };
 
 struct rs_link {
@@ -168,6 +224,8 @@ struct rs_link {
 	bool hb_fault;
 	bool hb_ready;
 	bool hb_drop;
+	bool slow;
+	u32 slow_streak;
 	struct rs_qp hb;
 	struct delayed_work hb_dwork;
 	void *hb_buf;
@@ -185,7 +243,30 @@ struct rs_hb_wire {
 struct rs_wr {
 	struct ib_cqe cqe;
 	struct roswap_cmd *cmd;
+	/* Batched chain: every link stays valid until the signaled tail settles. */
+	struct rs_wr *next;
+	struct rs_wr *head;
 	u8 which;
+	u8 last;
+	u8 failed;
+	/* WRs this copy was split into; only the last one is signaled. */
+	u8 parts;
+};
+
+#define RS_BATCH_MAX	32
+
+struct rs_batch_ent {
+	struct rs_qp *qp;
+	struct roswap_cmd *cmd;
+	struct ib_rdma_wr wr;
+	u8 which;
+	u8 posted;
+};
+
+struct rs_batch {
+	spinlock_t lock;
+	u16 n;
+	struct rs_batch_ent ent[RS_BATCH_MAX];
 };
 
 struct rs_bounce {
@@ -207,6 +288,7 @@ struct rs_bounce {
 
 struct roswap_cmd {
 	struct rs_wr wr[RS_NR_COPIES];
+	struct rs_wr part[RS_NR_COPIES];
 	struct rs_qp *qp[RS_NR_COPIES];
 	struct rs_bounce *bounce[RS_NR_COPIES];
 	struct rs_bounce *publish_bounce;
@@ -216,7 +298,15 @@ struct roswap_cmd {
 	bool poll_done;
 	atomic_t copy_word;
 	u32 seq;
-	u64 dma;
+	u64 seg_dma[RS_MAX_SEGS];
+	u32 seg_len[RS_MAX_SEGS];
+	struct ib_sge sge[RS_NR_COPIES][RS_MAX_SEGS];
+	u8 nsge[RS_NR_COPIES];
+	u8 nseg;
+	u8 npages;
+	/* Read: pages served as zero, and every copy must land its share. */
+	u8 need_all;
+	u32 zero_bm;
 	u64 off;
 	u32 len;
 	u32 gid[RS_NR_COPIES];
@@ -347,6 +437,11 @@ static void rs_link_failed(struct rs_link *link)
 	mod_delayed_work(roswap_cm, &link->recover_dwork, 0);
 }
 
+void rs_xport_link_failed(struct rs_link *link)
+{
+	rs_link_failed(link);
+}
+
 static void rs_credit_put(struct rs_qp *qp)
 {
 	int cur;
@@ -360,7 +455,7 @@ static void rs_credit_put(struct rs_qp *qp)
 	} while (atomic_cmpxchg(&qp->send_used, cur, cur - 1) != cur);
 }
 
-static int rs_credit_get(struct rs_qp *qp)
+static int rs_credit_get_n(struct rs_qp *qp, int n)
 {
 	int depth = qp->send_depth;
 	int cur;
@@ -369,10 +464,15 @@ static int rs_credit_get(struct rs_qp *qp)
 		depth = 1;
 	do {
 		cur = atomic_read(&qp->send_used);
-		if (cur >= depth)
+		if (cur + n > depth)
 			return -EAGAIN;
-	} while (atomic_cmpxchg(&qp->send_used, cur, cur + 1) != cur);
+	} while (atomic_cmpxchg(&qp->send_used, cur, cur + n) != cur);
 	return 0;
+}
+
+static int rs_credit_get(struct rs_qp *qp)
+{
+	return rs_credit_get_n(qp, 1);
 }
 
 static void rs_queue_poll(struct rs_qp *qp)
@@ -405,6 +505,15 @@ static void rs_fault_poll(struct rs_qp *qp, struct roswap_cmd *cmd, bool *done)
 		rs_queue_poll(qp);
 }
 
+static bool rs_qp_live(struct rs_qp *qp)
+{
+	if (atomic_read_acquire(&qp->state) != RS_QP_UP)
+		return false;
+	if (unlikely(!rs_xport_rdma()))
+		return rcu_access_pointer(qp->tcp);
+	return qp->cm_id;
+}
+
 static struct rs_qp *rs_qp_choose(struct rs_link *link, int hctx_set, bool read)
 {
 	struct rs_dev *want = rs_dev_of_set(hctx_set);
@@ -421,9 +530,9 @@ static struct rs_qp *rs_qp_choose(struct rs_link *link, int hctx_set, bool read)
 		int slot = (hctx_set + i) % n;
 		struct rs_qp *qp = &qps[slot * 2 + (read ? 0 : 1)];
 
-		if (atomic_read_acquire(&qp->state) != RS_QP_UP || !qp->cm_id)
+		if (!rs_qp_live(qp))
 			continue;
-		if (want && qp->dev != want)
+		if (rs_xport_rdma() && want && qp->dev != want)
 			continue;
 		return qp;
 	}
@@ -580,23 +689,57 @@ static void rs_finish_cmd(struct roswap_cmd *cmd)
 	rs_finish_now(cmd);
 }
 
+static void rs_unmap_segs(struct roswap_cmd *cmd)
+{
+	u32 i;
+
+	if (!cmd->dma_mapped)
+		return;
+	for (i = 0; i < cmd->nseg; i++)
+		ib_dma_unmap_page(cmd->dev, cmd->seg_dma[i], cmd->seg_len[i],
+				  cmd->dir);
+	cmd->dma_mapped = 0;
+}
+
+/* Zero the pages in @zero_bm; with DMA mappings gone so no unmap discards it. */
+static void rs_zero_pages(struct request *rq, u32 zero_bm)
+{
+	struct req_iterator iter;
+	struct bio_vec bv;
+	u32 pg = 0;
+
+	rq_for_each_segment(bv, rq, iter) {
+		unsigned int off;
+
+		for (off = 0; off < bv.bv_len; off += PAGE_SIZE, pg++) {
+			if (zero_bm & (1u << pg))
+				rs_zero_page(bv.bv_page, bv.bv_offset + off,
+					     min_t(unsigned int, PAGE_SIZE,
+						   bv.bv_len - off));
+		}
+	}
+}
+
 static void rs_finish_now(struct roswap_cmd *cmd)
 {
 	struct request *rq = blk_mq_rq_from_pdu(cmd);
 	u8 ok = rs_copy_ok((u32)atomic_read(&cmd->copy_word));
 
-	if (cmd->dma_mapped)
-		ib_dma_unmap_page(cmd->dev, cmd->dma, cmd->len, cmd->dir);
-	cmd->dma_mapped = 0;
+	rs_unmap_segs(cmd);
 	if (cmd->dir == DMA_FROM_DEVICE) {
-		rs_map_finish(cmd->off);
+		rs_map_finish_range(cmd->off, cmd->len, cmd->zero_bm);
+		if (cmd->need_all && (ok & cmd->sent_mask) != cmd->sent_mask)
+			ok = 0;
+		if (ok && cmd->zero_bm)
+			rs_zero_pages(rq, cmd->zero_bm);
 		if (ok)
 			blk_mq_end_request(rq, BLK_STS_OK);
 		else
 			rs_fail_cmd(cmd, rq);
 		return;
 	}
-	rs_map_finish_write(cmd->off, ok);
+	rs_map_finish_write_range(cmd->off, cmd->len, ok);
+	rs_capacity_check();
 	if (ok)
 		blk_mq_end_request(rq, BLK_STS_OK);
 	else
@@ -655,6 +798,42 @@ static u32 rs_copy_seq(u32 word)
 	return (word >> RS_COPY_SEQ_SHIFT) & RS_COPY_SEQ_MASK;
 }
 
+#define RS_SLOW_LIMIT 8
+
+static void rs_note_slow(struct rs_link *link)
+{
+	if (!link || rs_map_node_state(link->node_id) == RS_NODE_DEAD)
+		return;
+	if (link->slow_streak < RS_SLOW_LIMIT)
+		link->slow_streak++;
+	if (link->slow_streak >= RS_SLOW_LIMIT)
+		link->slow = true;
+}
+
+static void rs_note_fast(struct rs_link *link)
+{
+	if (!link)
+		return;
+	link->slow_streak = 0;
+	link->slow = false;
+}
+
+static void rs_note_hedge(struct roswap_cmd *cmd, u32 which)
+{
+	u32 other;
+
+	if (cmd->hedge_which >= RS_NR_COPIES)
+		return;
+	if (which == cmd->hedge_which) {
+		other = which ^ 1u;
+		if (cmd->qp[other])
+			rs_note_slow(cmd->qp[other]->link);
+		return;
+	}
+	if (cmd->qp[which])
+		rs_note_fast(cmd->qp[which]->link);
+}
+
 static void rs_note_done(struct roswap_cmd *cmd)
 {
 	bool *flag = READ_ONCE(cmd->done_flag);
@@ -675,7 +854,7 @@ static int rs_settle(struct roswap_cmd *cmd, u32 which, bool success, bool poste
 	struct rs_qp *qp = bounce ? bounce->qp : cmd->qp[which];
 	u32 old, new;
 
-	if (bounce || cmd->dir == DMA_FROM_DEVICE) {
+	if (bounce || (cmd->dir == DMA_FROM_DEVICE && !cmd->need_all)) {
 		int act = RS_ACT_WAIT;
 		bool took = false;
 
@@ -704,6 +883,7 @@ static int rs_settle(struct roswap_cmd *cmd, u32 which, bool success, bool poste
 					   bounce ? bounce : cmd->bounce[which]);
 				if (which == cmd->hedge_which)
 					atomic_inc(&rs_hedge_won);
+				rs_note_hedge(cmd, which);
 			} else {
 				WRITE_ONCE(cmd->publish_bounce, NULL);
 			}
@@ -732,26 +912,72 @@ static int rs_settle(struct roswap_cmd *cmd, u32 which, bool success, bool poste
 	return RS_ACT_PUBLISH;
 }
 
+static void rs_wc_error(struct roswap_cmd *cmd, u8 which, struct ib_wc *wc)
+{
+	struct rs_qp *qp = cmd->qp[which];
+
+	if (wc->status == IB_WC_SUCCESS || wc->status == IB_WC_WR_FLUSH_ERR)
+		return;
+	pr_err_ratelimited("rdma %s failed: %s\n",
+			   cmd->dir == DMA_TO_DEVICE ? "write" : "read",
+			   ib_wc_status_msg(wc->status));
+	if (qp && rs_wc_permanent(wc->status) &&
+	    rs_map_chunk_gen(cmd->gid[which]) == cmd->gen[which]) {
+		WRITE_ONCE(qp->link->key_wait, true);
+		atomic_inc(&rs_key_wait_hits);
+	}
+	rs_link_failed(qp ? qp->link : NULL);
+}
+
 static void rs_rdma_done(struct ib_cq *cq, struct ib_wc *wc)
 {
 	struct rs_wr *wr = container_of(wc->wr_cqe, struct rs_wr, cqe);
 	struct roswap_cmd *cmd = wr->cmd;
-	struct rs_qp *qp = cmd->qp[wr->which];
+	u8 i;
+
+	(void)cq;
+	rs_wc_error(cmd, wr->which, wc);
+	for (i = 1; i < wr->parts; i++)
+		rs_credit_put(cmd->qp[wr->which]);
+	rs_settle(cmd, wr->which, wc->status == IB_WC_SUCCESS && !wr->failed,
+		  true, NULL);
+}
+
+/* An unsignaled leading part of a split copy completes only on error. */
+static void rs_part_done(struct ib_cq *cq, struct ib_wc *wc)
+{
+	struct rs_wr *part = container_of(wc->wr_cqe, struct rs_wr, cqe);
+	struct roswap_cmd *cmd = part->cmd;
+
+	(void)cq;
+	rs_wc_error(cmd, part->which, wc);
+	if (wc->status != IB_WC_SUCCESS)
+		cmd->wr[part->which].failed = 1;
+}
+
+/*
+ * Only the tail of a chain is signaled. An unsignaled WR reports a
+ * completion only when it fails, and a send queue completes in order, so
+ * when the tail arrives every link without its own failure succeeded.
+ */
+static void rs_batch_done(struct ib_cq *cq, struct ib_wc *wc)
+{
+	struct rs_wr *wr = container_of(wc->wr_cqe, struct rs_wr, cqe);
+	struct rs_wr *cur, *next;
 	bool ok = wc->status == IB_WC_SUCCESS;
 
 	(void)cq;
-	if (!ok && wc->status != IB_WC_WR_FLUSH_ERR) {
-		pr_err_ratelimited("rdma %s failed: %s\n",
-				   cmd->dir == DMA_TO_DEVICE ? "write" : "read",
-				   ib_wc_status_msg(wc->status));
-		if (qp && rs_wc_permanent(wc->status) &&
-		    rs_map_chunk_gen(cmd->gid[wr->which]) == cmd->gen[wr->which]) {
-			WRITE_ONCE(qp->link->key_wait, true);
-			atomic_inc(&rs_key_wait_hits);
-		}
-		rs_link_failed(qp ? qp->link : NULL);
+	rs_wc_error(wr->cmd, wr->which, wc);
+	if (!wr->last) {
+		if (!ok)
+			wr->failed = 1;
+		return;
 	}
-	rs_settle(cmd, wr->which, ok, true, NULL);
+	wr->failed = !ok;
+	for (cur = wr->head; cur; cur = next) {
+		next = cur->next;
+		rs_settle(cur->cmd, cur->which, !cur->failed, true, NULL);
+	}
 }
 
 static u8 rs_pick_hedge(const struct rs_pick *pick, u8 post, bool read)
@@ -883,6 +1109,169 @@ static int rs_post_send(struct rs_qp *qp, struct ib_send_wr *wr)
 	return ret;
 }
 
+static void rs_requeue_unposted(struct roswap_cmd *cmd)
+{
+	cmd->done_flag = NULL;
+	cmd->sent_mask = 0;
+	cmd->qp[0] = NULL;
+	cmd->qp[1] = NULL;
+	rs_unmap_segs(cmd);
+	rs_map_finish_range(cmd->off, cmd->len, cmd->zero_bm);
+	blk_mq_requeue_request(blk_mq_rq_from_pdu(cmd), true);
+}
+
+/* Post one chain whole; returns how many WRs the provider took. */
+static int rs_post_chain(struct rs_qp *qp, struct ib_send_wr *first, int n)
+{
+	const struct ib_send_wr *bad = NULL;
+	struct ib_send_wr *w;
+	int ret, took = 0, i;
+
+	rcu_read_lock();
+	if (atomic_read_acquire(&qp->state) != RS_QP_UP || !qp->cm_id ||
+	    atomic_read(&qp->link->state) != RS_LINK_UP ||
+	    READ_ONCE(qp->link->stop)) {
+		rcu_read_unlock();
+		return 0;
+	}
+	if (rs_credit_get_n(qp, n)) {
+		rs_queue_poll(qp);
+		rcu_read_unlock();
+		return 0;
+	}
+	ret = ib_post_send(qp->cm_id->qp, first, &bad);
+	rcu_read_unlock();
+	if (!ret)
+		return n;
+	for (w = first; w && w != bad; w = w->next)
+		took++;
+	/* Credits cover the send queue and a QP in the wrong state rejects the first WR. */
+	WARN_ON_ONCE(took);
+	for (i = took; i < n; i++)
+		rs_credit_put(qp);
+	rs_link_failed(qp->link);
+	return took;
+}
+
+struct rs_unposted {
+	struct roswap_cmd *cmd;
+	u8 which;
+	u8 requeue;
+};
+
+static void rs_batch_flush(struct rs_batch *batch)
+{
+	struct rs_unposted miss[RS_BATCH_MAX];
+	int nmiss = 0, i, j;
+
+	spin_lock(&batch->lock);
+	for (i = 0; i < batch->n; i++) {
+		struct rs_batch_ent *e = &batch->ent[i], *prev;
+		struct rs_wr *head;
+		int n, took;
+
+		if (!e->qp || e->posted)
+			continue;
+		head = &e->cmd->wr[e->which];
+		prev = NULL;
+		n = 0;
+		for (j = i; j < batch->n; j++) {
+			struct rs_batch_ent *f = &batch->ent[j];
+			struct rs_wr *w;
+
+			if (f->qp != e->qp || f->posted)
+				continue;
+			w = &f->cmd->wr[f->which];
+			w->head = head;
+			w->next = NULL;
+			w->last = 0;
+			w->failed = 0;
+			f->wr.wr.next = NULL;
+			f->wr.wr.send_flags = 0;
+			if (prev) {
+				prev->wr.wr.next = &f->wr.wr;
+				prev->cmd->wr[prev->which].next = w;
+			}
+			prev = f;
+			n++;
+		}
+		prev->cmd->wr[prev->which].last = 1;
+		prev->wr.wr.send_flags = IB_SEND_SIGNALED;
+		took = rs_post_chain(e->qp, &e->wr.wr, n);
+		for (j = i; j < batch->n; j++) {
+			struct rs_batch_ent *f = &batch->ent[j];
+
+			if (f->qp != e->qp || f->posted)
+				continue;
+			f->posted = took-- > 0 ? 1 : 2;
+		}
+	}
+	for (i = 0; i < batch->n; i++) {
+		struct rs_batch_ent *e = &batch->ent[i];
+		bool any = false;
+
+		if (e->posted == 1)
+			continue;
+		for (j = 0; j < batch->n; j++)
+			if (batch->ent[j].cmd == e->cmd && batch->ent[j].posted == 1)
+				any = true;
+		for (j = 0; j < nmiss; j++)
+			if (miss[j].cmd == e->cmd && miss[j].requeue)
+				break;
+		if (j < nmiss)
+			continue;
+		miss[nmiss].cmd = e->cmd;
+		miss[nmiss].which = e->which;
+		miss[nmiss].requeue = !any;
+		nmiss++;
+	}
+	batch->n = 0;
+	spin_unlock(&batch->lock);
+	for (i = 0; i < nmiss; i++) {
+		if (miss[i].requeue)
+			rs_requeue_unposted(miss[i].cmd);
+		else
+			rs_settle(miss[i].cmd, miss[i].which, false, false, NULL);
+	}
+}
+
+/* Queue the ready copies of a mapped write; the caller flushes on bd->last. */
+static void rs_batch_add(struct rs_batch *batch, struct roswap_cmd *cmd,
+			 const struct rs_copies *copies, u8 ready)
+{
+	u32 i;
+
+	spin_lock(&batch->lock);
+	while (batch->n + RS_NR_COPIES > RS_BATCH_MAX) {
+		spin_unlock(&batch->lock);
+		rs_batch_flush(batch);
+		spin_lock(&batch->lock);
+	}
+	for (i = 0; i < RS_NR_COPIES; i++) {
+		struct rs_batch_ent *e;
+		struct rs_qp *qp = cmd->qp[i];
+
+		if (!(ready & (1u << i)))
+			continue;
+		e = &batch->ent[batch->n++];
+		memset(e, 0, sizeof(*e));
+		e->cmd = cmd;
+		e->which = (u8)i;
+		if (!qp || !qp->dev || qp->dev->ibdev != cmd->dev)
+			continue;
+		e->qp = qp;
+		cmd->wr[i].cqe.done = rs_batch_done;
+		cmd->wr[i].parts = 1;
+		e->wr.wr.opcode = IB_WR_RDMA_WRITE;
+		e->wr.wr.wr_cqe = &cmd->wr[i].cqe;
+		e->wr.wr.sg_list = cmd->sge[i];
+		e->wr.wr.num_sge = cmd->nsge[i];
+		e->wr.remote_addr = copies->r[i].addr;
+		e->wr.rkey = copies->r[i].rkey;
+	}
+	spin_unlock(&batch->lock);
+}
+
 static int rs_post_bounce(struct roswap_cmd *cmd, u32 which, u64 remote,
 			  u32 rkey, struct rs_qp *qp, int bounce_set)
 {
@@ -892,7 +1281,7 @@ static int rs_post_bounce(struct roswap_cmd *cmd, u32 which, u64 remote,
 	struct ib_device *dev;
 	int ret;
 
-	if (!qp || !qp->dev)
+	if (!qp || (rs_xport_rdma() && !qp->dev))
 		return -ENODEV;
 	bounce = rs_bounce_get(bounce_set);
 	if (!bounce)
@@ -925,6 +1314,33 @@ static int rs_post_bounce(struct roswap_cmd *cmd, u32 which, u64 remote,
 		hrtimer_start(&cmd->hedge_timer,
 			      ns_to_ktime((u64)read_hedge_us * NSEC_PER_USEC),
 			      HRTIMER_MODE_REL);
+	}
+	if (unlikely(!rs_xport_rdma())) {
+		struct rs_xio io = {};
+		int tret;
+
+		io.page[0] = bounce->page;
+		io.npages = 1;
+		io.bytes = PAGE_SIZE;
+		io.remote = remote;
+		io.rkey = rkey;
+		io.gid = bounce->gid;
+		io.gen = bounce->gen;
+		io.which = (u8)which;
+		io.read = 1;
+		io.kind = RS_XIO_BOUNCE;
+		io.obj = cmd;
+		io.aux = bounce;
+		io.link = qp->link;
+		tret = rs_tcp_submit(&qp->tcp, &io);
+		if (tret) {
+			if (which != cmd->hedge_which)
+				hrtimer_cancel(&cmd->hedge_timer);
+			cmd->bounce[which] = NULL;
+			rs_bounce_free(bounce, false);
+			return tret;
+		}
+		return 0;
 	}
 	sge.addr = bounce->dma;
 	sge.length = PAGE_SIZE;
@@ -1032,6 +1448,39 @@ static void rs_rb_done(struct ib_cq *cq, struct ib_wc *wc);
 /* Caller holds rcu_read_lock, which keeps the link from being freed between
  * choosing the QP and posting to it.
  */
+static int rs_tcp_rb_post(struct rs_rb *rb, u8 which)
+{
+	const struct rs_remote *r = &rb->job.copies.r[which];
+	struct rs_xio io = {};
+	struct rs_link *link;
+	struct rs_qp *qp;
+	int ret;
+
+	link = xa_load(&rs_links, r->node_id);
+	qp = link ? rs_qp_choose(link, rb->set, false) : NULL;
+	if (!qp)
+		return -ENODEV;
+	rb->qp = qp;
+	rb->gid = r->gid;
+	rb->gen = r->gen;
+	io.page[0] = rb->page;
+	io.npages = 1;
+	io.bytes = PAGE_SIZE;
+	io.remote = r->addr;
+	io.rkey = r->rkey;
+	io.gid = r->gid;
+	io.gen = r->gen;
+	io.which = which;
+	io.read = which == rb->job.src;
+	io.kind = RS_XIO_REBUILD;
+	io.obj = rb;
+	io.link = link;
+	ret = rs_tcp_submit(&qp->tcp, &io);
+	if (ret)
+		rb->qp = NULL;
+	return ret;
+}
+
 static int rs_rb_post(struct rs_rb *rb, u8 which)
 {
 	const struct rs_remote *r = &rb->job.copies.r[which];
@@ -1043,6 +1492,8 @@ static int rs_rb_post(struct rs_rb *rb, u8 which)
 	struct rs_qp *qp;
 	int ret;
 
+	if (unlikely(!rs_xport_rdma()))
+		return rs_tcp_rb_post(rb, which);
 	link = xa_load(&rs_links, r->node_id);
 	qp = link ? rs_qp_choose(link, rb->set, false) : NULL;
 	if (!qp || !qp->dev)
@@ -1078,24 +1529,13 @@ static int rs_rb_post(struct rs_rb *rb, u8 which)
 	return ret;
 }
 
-static void rs_rb_done(struct ib_cq *cq, struct ib_wc *wc)
+static void rs_rb_continue(struct rs_rb *rb, bool ok)
 {
-	struct rs_rb *rb = container_of(wc->wr_cqe, struct rs_rb, cqe);
-	struct rs_qp *qp = rb->qp;
-	bool ok = wc->status == IB_WC_SUCCESS;
 	int ret;
 
-	(void)cq;
-	rs_credit_put(qp);
-	ib_dma_unmap_page(rb->dev, rb->dma, PAGE_SIZE, rb->dir);
-	rb->dma = 0;
-	if (!ok && wc->status != IB_WC_WR_FLUSH_ERR && qp) {
-		if (rs_wc_permanent(wc->status) &&
-		    rs_map_chunk_gen(rb->gid) == rb->gen) {
-			WRITE_ONCE(qp->link->key_wait, true);
-			atomic_inc(&rs_key_wait_hits);
-		}
-		rs_link_failed(qp->link);
+	if (rb->dma && rb->dev) {
+		ib_dma_unmap_page(rb->dev, rb->dma, PAGE_SIZE, rb->dir);
+		rb->dma = 0;
 	}
 	if (ok && !rb->writing) {
 		rb->writing = true;
@@ -1107,6 +1547,61 @@ static void rs_rb_done(struct ib_cq *cq, struct ib_wc *wc)
 		ok = false;
 	}
 	rs_rb_finish(rb, ok && rb->writing, true);
+}
+
+static void rs_rb_done(struct ib_cq *cq, struct ib_wc *wc)
+{
+	struct rs_rb *rb = container_of(wc->wr_cqe, struct rs_rb, cqe);
+	struct rs_qp *qp = rb->qp;
+	bool ok = wc->status == IB_WC_SUCCESS;
+
+	(void)cq;
+	rs_credit_put(qp);
+	if (!ok && wc->status != IB_WC_WR_FLUSH_ERR && qp) {
+		if (rs_wc_permanent(wc->status) &&
+		    rs_map_chunk_gen(rb->gid) == rb->gen) {
+			WRITE_ONCE(qp->link->key_wait, true);
+			atomic_inc(&rs_key_wait_hits);
+		}
+		rs_link_failed(qp->link);
+	}
+	rs_rb_continue(rb, ok);
+}
+
+void rs_xport_done(const struct rs_xio *io, int status)
+{
+	bool ok = !io ? false : status == RS_XIO_OK;
+
+	if (!io)
+		return;
+	if (!ok && io->link) {
+		if (status == RS_XIO_KEY && rs_map_chunk_gen(io->gid) == io->gen) {
+			WRITE_ONCE(io->link->key_wait, true);
+			atomic_inc(&rs_key_wait_hits);
+		}
+		rs_link_failed(io->link);
+	}
+	switch (io->kind) {
+	case RS_XIO_COPY:
+		rs_settle(io->obj, io->which, ok, false, NULL);
+		break;
+	case RS_XIO_BOUNCE: {
+		struct rs_bounce *bounce = io->aux;
+		int act;
+
+		if (!bounce)
+			break;
+		act = rs_settle(io->obj, bounce->which, ok, false, bounce);
+		if (act != RS_ACT_PUBLISH)
+			rs_bounce_free(bounce, false);
+		break;
+	}
+	case RS_XIO_REBUILD:
+		rs_rb_continue(io->obj, ok);
+		break;
+	default:
+		break;
+	}
 }
 
 static void rs_rb_refill(void)
@@ -1130,6 +1625,7 @@ static void rs_rebuild_work(struct work_struct *work)
 	(void)work;
 	if (READ_ONCE(rs_rb_stop))
 		return;
+	rs_capacity_check();
 	rs_rb_refill();
 	while (READ_ONCE(rebuild_mbps)) {
 		if (!rs_rb_tokens) {
@@ -1284,41 +1780,251 @@ static void rs_hedge_timer_init(struct hrtimer *timer)
 #endif
 }
 
-static blk_status_t rs_retry_status(struct blk_mq_hw_ctx *hctx, u64 off, bool retry)
+static blk_status_t rs_retry_status(struct blk_mq_hw_ctx *hctx, u64 off, u32 len,
+				    u32 zero_bm, bool retry)
 {
-	rs_map_finish(off);
+	rs_map_finish_range(off, len, zero_bm);
 	if (!retry)
 		return BLK_STS_IOERR;
 	rs_kick_hctx(hctx);
 	return BLK_STS_DEV_RESOURCE;
 }
 
+static int rs_map_segs(struct request *rq, struct roswap_cmd *cmd)
+{
+	struct req_iterator iter;
+	struct bio_vec bv;
+
+	cmd->nseg = 0;
+	cmd->dma_mapped = 1;
+	rq_for_each_bvec(bv, rq, iter) {
+		u64 dma;
+
+		if (cmd->nseg == RS_MAX_SEGS)
+			goto err;
+		dma = ib_dma_map_page(cmd->dev, bv.bv_page, bv.bv_offset, bv.bv_len,
+				      cmd->dir);
+		if (ib_dma_mapping_error(cmd->dev, dma))
+			goto err;
+		cmd->seg_dma[cmd->nseg] = dma;
+		cmd->seg_len[cmd->nseg] = bv.bv_len;
+		cmd->nseg++;
+	}
+	return 0;
+err:
+	rs_unmap_segs(cmd);
+	return -EIO;
+}
+
+/*
+ * One SGE run per copy over the request's pages. A read sends pages it must
+ * not take from this copy (zero pages, or pages another copy owns when no
+ * copy holds the whole range) into the device's scratch pages.
+ */
+static void rs_build_sges(struct roswap_cmd *cmd, u32 which, struct rs_qp *qp,
+			  const u8 *valid, bool read)
+{
+	struct ib_sge *sge = cmd->sge[which];
+	u32 seg = 0, seg_off = 0, pg, n = 0;
+
+	for (pg = 0; pg < cmd->npages; pg++) {
+		u64 addr = cmd->seg_dma[seg] + seg_off;
+		u32 owner = (valid[pg] & RS_S_C0) ? 0 : 1;
+
+		if (read && ((cmd->zero_bm & (1u << pg)) ||
+			     (cmd->need_all && owner != which)))
+			addr = qp->dev->scratch_dma + ((u64)pg << PAGE_SHIFT);
+		if (n && sge[n - 1].addr + sge[n - 1].length == addr) {
+			sge[n - 1].length += PAGE_SIZE;
+		} else {
+			sge[n].addr = addr;
+			sge[n].length = PAGE_SIZE;
+			sge[n].lkey = qp->dev->pd->local_dma_lkey;
+			n++;
+		}
+		seg_off += PAGE_SIZE;
+		if (seg_off >= cmd->seg_len[seg]) {
+			seg++;
+			seg_off = 0;
+		}
+	}
+	cmd->nsge[which] = (u8)n;
+}
+
+/* A copy with more SGEs than the QP takes goes out as a chain, tail signaled. */
+static noinline int rs_post_split(struct roswap_cmd *cmd, u32 which,
+				  struct rs_qp *qp, const struct rs_remote *r,
+				  bool read, u32 parts)
+{
+	struct ib_rdma_wr wrs[RS_MAX_SEGS] = {};
+	struct ib_sge *sge = cmd->sge[which];
+	u32 n = cmd->nsge[which], max = qp->max_sge, p, s = 0, k;
+	u64 remote = r->addr;
+
+	cmd->part[which].cmd = cmd;
+	cmd->part[which].which = (u8)which;
+	cmd->part[which].cqe.done = rs_part_done;
+	for (p = 0; p < parts; p++) {
+		struct ib_rdma_wr *wr = &wrs[p];
+		u32 cnt = min(max, n - s);
+
+		wr->wr.opcode = read ? IB_WR_RDMA_READ : IB_WR_RDMA_WRITE;
+		wr->wr.sg_list = &sge[s];
+		wr->wr.num_sge = (int)cnt;
+		wr->remote_addr = remote;
+		wr->rkey = r->rkey;
+		for (k = 0; k < cnt; k++)
+			remote += sge[s + k].length;
+		s += cnt;
+		if (p + 1 < parts) {
+			wr->wr.wr_cqe = &cmd->part[which].cqe;
+			wr->wr.next = &wrs[p + 1].wr;
+		} else {
+			wr->wr.wr_cqe = &cmd->wr[which].cqe;
+			wr->wr.send_flags = IB_SEND_SIGNALED;
+		}
+	}
+	return rs_post_chain(qp, &wrs[0].wr, (int)parts) == (int)parts ? 0 : -EAGAIN;
+}
+
+static int rs_post_copy(struct roswap_cmd *cmd, u32 which, struct rs_qp *qp,
+			const struct rs_remote *r, bool read)
+{
+	u32 max = qp->max_sge ? qp->max_sge : 1;
+	u32 parts = DIV_ROUND_UP(cmd->nsge[which], max);
+	struct ib_rdma_wr wr = {};
+
+	cmd->wr[which].cqe.done = rs_rdma_done;
+	cmd->wr[which].failed = 0;
+	cmd->wr[which].parts = (u8)parts;
+	if (parts > 1)
+		return rs_post_split(cmd, which, qp, r, read, parts);
+	wr.wr.opcode = read ? IB_WR_RDMA_READ : IB_WR_RDMA_WRITE;
+	wr.wr.wr_cqe = &cmd->wr[which].cqe;
+	wr.wr.sg_list = cmd->sge[which];
+	wr.wr.num_sge = cmd->nsge[which];
+	wr.wr.send_flags = IB_SEND_SIGNALED;
+	wr.remote_addr = r->addr;
+	wr.rkey = r->rkey;
+	return rs_post_chain(qp, &wr.wr, 1) == 1 ? 0 : -EAGAIN;
+}
+
+static int rs_xio_from_rq(struct request *rq, struct rs_xio *io)
+{
+	struct req_iterator iter;
+	struct bio_vec bv;
+
+	io->npages = 0;
+	io->bytes = 0;
+	rq_for_each_bvec(bv, rq, iter) {
+		u32 off = 0;
+
+		while (off < bv.bv_len) {
+			if (io->npages >= RS_MAX_SEGS)
+				return -EINVAL;
+			io->page[io->npages++] = nth_page(bv.bv_page, off >> PAGE_SHIFT);
+			off += PAGE_SIZE;
+		}
+		io->bytes += bv.bv_len;
+	}
+	return io->npages ? 0 : -EINVAL;
+}
+
+static u32 rs_tcp_omit(struct roswap_cmd *cmd, u32 which, const u8 *valid, bool read)
+{
+	u32 omit = 0, pg;
+
+	if (!read)
+		return 0;
+	for (pg = 0; pg < cmd->npages; pg++) {
+		u32 owner = (valid[pg] & RS_S_C0) ? 0 : 1;
+
+		if ((cmd->zero_bm & (1u << pg)) || (cmd->need_all && owner != which))
+			omit |= 1u << pg;
+	}
+	return omit;
+}
+
+static blk_status_t rs_tcp_queue_copies(struct request *rq, struct roswap_cmd *cmd,
+					const struct rs_copies *copies, u8 ready,
+					const u8 *valid, bool read)
+{
+	u32 i;
+	int nposted = 0;
+
+	blk_mq_start_request(rq);
+	for (i = 0; i < RS_NR_COPIES; i++) {
+		struct rs_qp *qp = cmd->qp[i];
+		struct rs_xio io = {};
+		int ret = -ENODEV;
+
+		if (!(ready & (1u << i)))
+			continue;
+		if (qp && !rs_xio_from_rq(rq, &io)) {
+			io.remote = copies->r[i].addr;
+			io.rkey = copies->r[i].rkey;
+			io.gid = copies->r[i].gid;
+			io.gen = copies->r[i].gen;
+			io.which = (u8)i;
+			io.read = read;
+			io.omit = rs_tcp_omit(cmd, i, valid, read);
+			io.kind = RS_XIO_COPY;
+			io.obj = cmd;
+			io.link = qp->link;
+			ret = rs_tcp_submit(&qp->tcp, &io);
+		}
+		if (ret) {
+			if (!nposted) {
+				rs_requeue_unposted(cmd);
+				return BLK_STS_OK;
+			}
+			rs_settle(cmd, i, false, false, NULL);
+			return BLK_STS_OK;
+		}
+		nposted++;
+	}
+	if (!nposted)
+		rs_requeue_unposted(cmd);
+	return BLK_STS_OK;
+}
+
 static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 				   const struct rs_copies *copies,
 				   const struct rs_pick *pick, u8 ready,
-				   const struct bio_vec *bv, u64 off, bool read,
-				   int bounce_set)
+				   const u8 *valid, bool read, int bounce_set,
+				   struct rs_batch *batch)
 {
 	struct ib_device *dev = NULL;
-	struct rs_dev *rsdev = NULL;
+	bool batchable = batch && !read;
 	u32 i;
 	int nposted = 0;
 	u8 hedge;
 
-	for (i = 0; i < RS_NR_COPIES; i++) {
-		if (!(ready & (1u << i)) || !pick[i].qp || !pick[i].qp->dev)
-			continue;
-		rsdev = pick[i].qp->dev;
-		dev = rsdev->ibdev;
-		break;
-	}
-	if (!dev) {
-		rs_map_finish(off);
-		return BLK_STS_IOERR;
+	if (unlikely(!rs_xport_rdma())) {
+		bool any = false;
+
+		for (i = 0; i < RS_NR_COPIES; i++) {
+			if ((ready & (1u << i)) && pick[i].qp &&
+			    rcu_access_pointer(pick[i].qp->tcp))
+				any = true;
+		}
+		if (!any) {
+			rs_map_finish_range(cmd->off, cmd->len, cmd->zero_bm);
+			return BLK_STS_IOERR;
+		}
+	} else {
+		for (i = 0; i < RS_NR_COPIES; i++) {
+			if (!(ready & (1u << i)) || !pick[i].qp || !pick[i].qp->dev)
+				continue;
+			dev = pick[i].qp->dev->ibdev;
+			break;
+		}
+		if (!dev) {
+			rs_map_finish_range(cmd->off, cmd->len, cmd->zero_bm);
+			return BLK_STS_IOERR;
+		}
 	}
 	cmd->dev = dev;
-	cmd->off = off;
-	cmd->len = bv->bv_len;
 	cmd->dir = read ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
 	cmd->sent_mask = ready;
 	cmd->done_flag = NULL;
@@ -1327,6 +2033,7 @@ static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 	cmd->hedge_which = RS_NR_COPIES;
 	cmd->use_bounce = 0;
 	cmd->dma_mapped = 0;
+	cmd->nseg = 0;
 	cmd->publish_bounce = NULL;
 	cmd->bounce[0] = NULL;
 	cmd->bounce[1] = NULL;
@@ -1334,7 +2041,7 @@ static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 	{
 		u32 sent_word = cmd->seq << RS_COPY_SEQ_SHIFT;
 
-		hedge = rs_pick_hedge(pick, ready, read);
+		hedge = cmd->npages == 1 ? rs_pick_hedge(pick, ready, read) : 0;
 		for (i = 0; i < RS_NR_COPIES; i++) {
 			cmd->qp[i] = NULL;
 			cmd->wr[i].cmd = cmd;
@@ -1356,6 +2063,7 @@ static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 		atomic_set(&cmd->copy_word, (int)sent_word);
 	}
 	if (read && cmd->hedge_which < RS_NR_COPIES) {
+		struct bio_vec bv = req_bvec(rq);
 		u32 primary = 0;
 		struct rs_bounce *probe = rs_bounce_get(bounce_set);
 
@@ -1364,8 +2072,8 @@ static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 		rs_bounce_free(probe, false);
 		while (!(ready & (1u << primary)))
 			primary++;
-		cmd->user_page = bv->bv_page;
-		cmd->user_off = bv->bv_offset;
+		cmd->user_page = bv.bv_page;
+		cmd->user_off = bv.bv_offset;
 		cmd->use_bounce = 1;
 		cmd->done_flag = &cmd->poll_done;
 		blk_mq_start_request(rq);
@@ -1374,7 +2082,7 @@ static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 				   bounce_set)) {
 			hrtimer_cancel(&cmd->hedge_timer);
 			cancel_work(&cmd->hedge_work);
-			rs_map_finish(off);
+			rs_map_finish_range(cmd->off, cmd->len, cmd->zero_bm);
 			blk_mq_requeue_request(rq, true);
 			return BLK_STS_OK;
 		}
@@ -1382,17 +2090,27 @@ static blk_status_t rs_post_copies(struct request *rq, struct roswap_cmd *cmd,
 	}
 direct:
 	cmd->hedge_which = RS_NR_COPIES;
-	cmd->dma = ib_dma_map_page(dev, bv->bv_page, bv->bv_offset, bv->bv_len,
-				   cmd->dir);
-	if (ib_dma_mapping_error(dev, cmd->dma)) {
-		rs_map_finish(off);
+	if (unlikely(!rs_xport_rdma()))
+		return rs_tcp_queue_copies(rq, cmd, copies, ready, valid, read);
+	if (rs_map_segs(rq, cmd)) {
+		rs_map_finish_range(cmd->off, cmd->len, cmd->zero_bm);
 		return BLK_STS_RESOURCE;
 	}
-	cmd->dma_mapped = 1;
-	blk_mq_start_request(rq);
 	for (i = 0; i < RS_NR_COPIES; i++) {
-		struct ib_rdma_wr wr = {};
-		struct ib_sge sge;
+		struct rs_qp *qp = cmd->qp[i];
+
+		if (!(ready & (1u << i)) || !qp || !qp->dev || qp->dev->ibdev != dev)
+			continue;
+		rs_build_sges(cmd, i, qp, valid, read);
+		if (cmd->nsge[i] > qp->max_sge)
+			batchable = false;
+	}
+	blk_mq_start_request(rq);
+	if (batchable) {
+		rs_batch_add(batch, cmd, copies, ready);
+		return BLK_STS_OK;
+	}
+	for (i = 0; i < RS_NR_COPIES; i++) {
 		struct rs_qp *qp;
 		int ret;
 
@@ -1401,31 +2119,13 @@ direct:
 		qp = cmd->qp[i];
 		ret = -ENODEV;
 		if (qp && qp->dev && qp->dev->ibdev == dev) {
-			sge.addr = cmd->dma;
-			sge.length = cmd->len;
-			sge.lkey = qp->dev->pd->local_dma_lkey;
-			cmd->wr[i].cqe.done = rs_rdma_done;
-			if (read && qp->poll_direct)
+			if (read && qp->poll_direct && !cmd->need_all)
 				cmd->done_flag = &cmd->poll_done;
-			wr.wr.opcode = read ? IB_WR_RDMA_READ : IB_WR_RDMA_WRITE;
-			wr.wr.wr_cqe = &cmd->wr[i].cqe;
-			wr.wr.sg_list = &sge;
-			wr.wr.num_sge = 1;
-			wr.wr.send_flags = IB_SEND_SIGNALED;
-			wr.remote_addr = copies->r[i].addr;
-			wr.rkey = copies->r[i].rkey;
-			ret = rs_post_send(qp, &wr.wr);
+			ret = rs_post_copy(cmd, i, qp, &copies->r[i], read);
 		}
 		if (ret) {
 			if (!nposted) {
-				cmd->done_flag = NULL;
-				cmd->sent_mask = 0;
-				cmd->qp[0] = NULL;
-				cmd->qp[1] = NULL;
-				ib_dma_unmap_page(dev, cmd->dma, cmd->len, cmd->dir);
-				cmd->dma_mapped = 0;
-				rs_map_finish(off);
-				blk_mq_requeue_request(rq, true);
+				rs_requeue_unposted(cmd);
 				return BLK_STS_OK;
 			}
 			rs_settle(cmd, i, false, false, NULL);
@@ -1434,27 +2134,51 @@ direct:
 		nposted++;
 		if (read && qp->poll_direct) {
 			rcu_read_lock();
-			rs_fault_poll(qp, cmd, &cmd->poll_done);
+			if (cmd->need_all)
+				rs_queue_poll(qp);
+			else
+				rs_fault_poll(qp, cmd, &cmd->poll_done);
 			rcu_read_unlock();
 		}
 	}
 	return BLK_STS_OK;
 }
 
-static blk_status_t rs_queue_rq(struct blk_mq_hw_ctx *hctx,
-				const struct blk_mq_queue_data *bd)
+/* Each bvec must be whole pages so every 4KB block maps to one SGE run. */
+static int rs_rq_pages(struct request *rq)
 {
+	struct req_iterator iter;
+	struct bio_vec bv;
+	u32 bytes = 0, nseg = 0;
+
+	rq_for_each_bvec(bv, rq, iter) {
+		if ((bv.bv_offset | bv.bv_len) & (PAGE_SIZE - 1) || !bv.bv_len)
+			return -EINVAL;
+		bytes += bv.bv_len;
+		nseg++;
+	}
+	if (!nseg || nseg > RS_MAX_SEGS || bytes != blk_rq_bytes(rq) ||
+	    bytes > RS_MAX_SEGS * PAGE_SIZE)
+		return -EINVAL;
+	return (int)(bytes >> PAGE_SHIFT);
+}
+
+static blk_status_t rs_queue_one(struct blk_mq_hw_ctx *hctx,
+				 const struct blk_mq_queue_data *bd)
+{
+	struct rs_batch *batch = READ_ONCE(post_batch) ? hctx->driver_data : NULL;
 	struct request *rq = bd->rq;
 	struct roswap_cmd *cmd = blk_mq_rq_to_pdu(rq);
 	struct rs_copies copies;
 	struct rs_pick pick[RS_NR_COPIES];
-	struct bio_vec bv;
+	u8 valid[RS_MAX_SEGS];
 	bool read = req_op(rq) == REQ_OP_READ;
 	bool retry = false;
 	int set = rs_hctx_set(hctx);
+	u32 zero = 0, len;
 	u64 off;
-	u8 ready;
-	int ret;
+	u8 ready, common = RS_S_C0 | RS_S_C1;
+	int ret, pages, i;
 
 	if (req_op(rq) == REQ_OP_DISCARD) {
 		off = (u64)blk_rq_pos(rq) << SECTOR_SHIFT;
@@ -1463,23 +2187,26 @@ static blk_status_t rs_queue_rq(struct blk_mq_hw_ctx *hctx,
 			return BLK_STS_RESOURCE;
 		if (ret)
 			return BLK_STS_IOERR;
+		rs_capacity_check();
 		blk_mq_start_request(rq);
 		blk_mq_end_request(rq, BLK_STS_OK);
 		return BLK_STS_OK;
 	}
 	if (!read && req_op(rq) != REQ_OP_WRITE)
 		return BLK_STS_NOTSUPP;
-	bv = req_bvec(rq);
-	if (bv.bv_len != PAGE_SIZE)
+	pages = rs_rq_pages(rq);
+	if (pages < 0)
 		return BLK_STS_IOERR;
 	off = (u64)blk_rq_pos(rq) << SECTOR_SHIFT;
+	len = blk_rq_bytes(rq);
+	memset(valid, 0, sizeof(valid));
 	if (read)
-		ret = rs_map_lookup_read(off, bv.bv_len, &copies);
+		ret = rs_map_lookup_read_range(off, len, &copies, &zero, valid);
 	else
-		ret = rs_map_prepare_write(off, bv.bv_len, &copies);
+		ret = rs_map_prepare_write_range(off, len, &copies);
 	if (ret == RS_MAP_ZERO) {
-		rs_zero_page(bv.bv_page, bv.bv_offset, bv.bv_len);
 		blk_mq_start_request(rq);
+		rs_zero_pages(rq, (u32)((1ull << pages) - 1));
 		blk_mq_end_request(rq, BLK_STS_OK);
 		return BLK_STS_OK;
 	}
@@ -1493,11 +2220,73 @@ static blk_status_t rs_queue_rq(struct blk_mq_hw_ctx *hctx,
 	}
 	if (ret)
 		return BLK_STS_IOERR;
+	cmd->off = off;
+	cmd->len = len;
+	cmd->npages = (u8)pages;
+	cmd->zero_bm = zero;
+	cmd->need_all = 0;
+	if (read) {
+		for (i = 0; i < pages; i++) {
+			if (!(zero & (1u << i)))
+				common &= valid[i];
+		}
+		if (common)
+			copies.mask &= common;
+		else
+			cmd->need_all = 1;
+	}
 	rs_classify(&copies, read, set, pick, &retry);
-	ready = rs_ready_mask(pick, read);
-	if (!ready)
-		return rs_retry_status(hctx, off, retry);
-	return rs_post_copies(rq, cmd, &copies, pick, ready, &bv, off, read, set);
+	if (cmd->need_all) {
+		ready = rs_ready_mask(pick, false);
+		if (ready != copies.mask)
+			return rs_retry_status(hctx, off, len, zero, retry);
+	} else {
+		ready = rs_ready_mask(pick, read);
+		if (!ready)
+			return rs_retry_status(hctx, off, len, zero, retry);
+	}
+	return rs_post_copies(rq, cmd, &copies, pick, ready, valid, read, set,
+			      batch);
+}
+
+static void rs_commit_rqs(struct blk_mq_hw_ctx *hctx)
+{
+	struct rs_batch *batch = hctx->driver_data;
+
+	if (batch && READ_ONCE(batch->n))
+		rs_batch_flush(batch);
+}
+
+static blk_status_t rs_queue_rq(struct blk_mq_hw_ctx *hctx,
+				const struct blk_mq_queue_data *bd)
+{
+	blk_status_t ret = rs_queue_one(hctx, bd);
+
+	if (bd->last)
+		rs_commit_rqs(hctx);
+	return ret;
+}
+
+static int rs_init_hctx(struct blk_mq_hw_ctx *hctx, void *data,
+			unsigned int hctx_idx)
+{
+	struct rs_batch *batch;
+
+	(void)data;
+	(void)hctx_idx;
+	batch = kzalloc_node(sizeof(*batch), GFP_KERNEL, hctx->numa_node);
+	if (!batch)
+		return -ENOMEM;
+	spin_lock_init(&batch->lock);
+	hctx->driver_data = batch;
+	return 0;
+}
+
+static void rs_exit_hctx(struct blk_mq_hw_ctx *hctx, unsigned int hctx_idx)
+{
+	(void)hctx_idx;
+	kfree(hctx->driver_data);
+	hctx->driver_data = NULL;
 }
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
@@ -1559,6 +2348,9 @@ static int rs_map_queues(struct blk_mq_tag_set *set)
 
 static const struct blk_mq_ops roswap_mq_ops = {
 	.queue_rq = rs_queue_rq,
+	.commit_rqs = rs_commit_rqs,
+	.init_hctx = rs_init_hctx,
+	.exit_hctx = rs_exit_hctx,
 	.init_request = rs_init_request,
 	.exit_request = rs_exit_request,
 	.map_queues = rs_map_queues,
@@ -1668,6 +2460,34 @@ static int rs_clamp_depth(struct ib_device *dev)
 
 static DEFINE_MUTEX(rs_dev_mu);
 
+#define RS_SCRATCH_ORDER	get_order(RS_MAX_SEGS * PAGE_SIZE)
+
+
+static int rs_scratch_init(struct rs_dev *d)
+{
+	d->scratch = alloc_pages_node(d->numa, GFP_KERNEL, RS_SCRATCH_ORDER);
+	if (!d->scratch)
+		return -ENOMEM;
+	d->scratch_dma = ib_dma_map_page(d->ibdev, d->scratch, 0,
+					 RS_MAX_SEGS * PAGE_SIZE, DMA_FROM_DEVICE);
+	if (ib_dma_mapping_error(d->ibdev, d->scratch_dma)) {
+		__free_pages(d->scratch, RS_SCRATCH_ORDER);
+		d->scratch = NULL;
+		return -EIO;
+	}
+	return 0;
+}
+
+static void rs_scratch_free(struct rs_dev *d)
+{
+	if (!d->scratch)
+		return;
+	ib_dma_unmap_page(d->ibdev, d->scratch_dma, RS_MAX_SEGS * PAGE_SIZE,
+			  DMA_FROM_DEVICE);
+	__free_pages(d->scratch, RS_SCRATCH_ORDER);
+	d->scratch = NULL;
+}
+
 static int rs_adopt_device(struct ib_device *dev)
 {
 	struct rs_dev *ndev;
@@ -1695,6 +2515,12 @@ static int rs_adopt_device(struct ib_device *dev)
 	ndev->pd = pd;
 	ndev->numa = dev_to_node(&dev->dev);
 	ndev->send_depth = rs_clamp_depth(dev);
+	ret = rs_scratch_init(ndev);
+	if (ret) {
+		ib_dealloc_pd(pd);
+		kfree(ndev);
+		goto out;
+	}
 	rs_devs = ndev;
 	rs_nr_devs = 1;
 	for (i = 0; i < rs_nr_sets; i++)
@@ -1768,6 +2594,10 @@ static int rs_qp_connect(struct rs_qp *qp)
 	struct sockaddr *src = NULL;
 	int ret, vec;
 
+	if (unlikely(!rs_xport_rdma()))
+		return rs_tcp_open(&link->dst, link->node_id, link->epoch,
+				   link->chunk_mb, qp->cpu, qp->purpose, link,
+				   &qp->tcp);
 	reinit_completion(&qp->cm_done);
 	id = rdma_create_id(&init_net, rs_cm_handler, qp, RDMA_PS_TCP, IB_QPT_RC);
 	if (IS_ERR(id))
@@ -1802,9 +2632,19 @@ static int rs_qp_connect(struct rs_qp *qp)
 			goto err_id;
 		}
 	}
+	qp->max_sge = min3(RS_MAX_SEGS, id->device->attrs.max_send_sge,
+			   id->device->attrs.max_sge_rd);
+	if (sge_limit && sge_limit < qp->max_sge)
+		qp->max_sge = sge_limit;
+	if (!qp->max_sge)
+		qp->max_sge = 1;
 	qp->send_depth = qp->dev->send_depth;
 	if (qp->send_limit && qp->send_limit < qp->send_depth)
 		qp->send_depth = qp->send_limit;
+	/* One request posts all its WRs at once; a smaller queue never takes it. */
+	if (qp->purpose != RS_QP_HB)
+		qp->send_depth = max_t(int, qp->send_depth,
+				       DIV_ROUND_UP(RS_MAX_SEGS, qp->max_sge));
 	vec = rs_comp_vector(id->device, qp->cpu);
 	/* One spare slot so teardown can post a drain WR while a send is in flight. */
 	qp->cq_depth = qp->send_depth + 1;
@@ -1819,6 +2659,7 @@ static int rs_qp_connect(struct rs_qp *qp)
 		qp->cq = NULL;
 		goto err_id;
 	}
+	qp_attr.cap.max_send_sge = qp->max_sge;
 	qp_attr.cap.max_send_wr = qp->cq_depth;
 	qp_attr.send_cq = qp->cq;
 	qp_attr.recv_cq = qp->cq;
@@ -1919,6 +2760,8 @@ static void rs_qp_drain(struct rs_qp *qp)
 
 static void rs_qp_teardown(struct rs_qp *qp)
 {
+	if (rcu_access_pointer(qp->tcp))
+		rs_tcp_detach(&qp->tcp);
 	if (!qp->cm_id)
 		return;
 	rdma_disconnect(qp->cm_id);
@@ -2229,14 +3072,14 @@ static int rs_add_disk(void)
 	}
 	roswap_disk->queue = q;
 #else
-	roswap_disk = roswap_alloc_disk(&roswap_tag_set);
+	roswap_disk = roswap_alloc_disk(&roswap_tag_set, RS_MAX_SEGS);
 	if (IS_ERR(roswap_disk)) {
 		ret = PTR_ERR(roswap_disk);
 		roswap_disk = NULL;
 		goto err_tag;
 	}
 #endif
-	roswap_apply_queue_limits(roswap_disk);
+	roswap_apply_queue_limits(roswap_disk, RS_MAX_SEGS);
 	roswap_disk->major = roswap_major_id;
 	roswap_disk->first_minor = 0;
 	roswap_disk->minors = 1;
@@ -2342,6 +3185,8 @@ static void rs_hb_note(struct rs_link *link, bool completed, u64 tick, u64 boot)
 		link->hb_boot = boot;
 	if (link->hb_fault)
 		view.state = RS_NODE_SUSPECT;
+	if (link->slow && view.state == RS_NODE_UP)
+		view.state = RS_NODE_SUSPECT;
 	changed = rs_map_node_set_state(link->node_id, view.state);
 	if (changed < 0)
 		return;
@@ -2376,6 +3221,43 @@ static int rs_hb_connect(struct rs_link *link)
 	return rs_hb_map(link);
 }
 
+static void rs_hb_tcp(struct rs_link *link)
+{
+	struct rs_hb_wire wire;
+	int ret;
+
+	if (READ_ONCE(link->hb_drop)) {
+		WRITE_ONCE(link->hb_drop, false);
+		rs_tcp_detach(&link->hb.tcp);
+		atomic_set(&link->hb.state, RS_QP_OFF);
+		rs_hb_note(link, false, 0, 0);
+	}
+	if (!rcu_access_pointer(link->hb.tcp)) {
+		if (!link->hb_ready) {
+			rs_qp_prep(&link->hb, link, 0, RS_QP_HB);
+			link->hb_ready = true;
+		}
+		ret = rs_tcp_open(&link->dst, link->node_id, link->epoch,
+				  link->chunk_mb, 0, RS_QP_HB, link,
+				  &link->hb.tcp);
+		if (ret) {
+			rs_hb_note(link, false, 0, 0);
+			return;
+		}
+		atomic_set(&link->hb.state, RS_QP_UP);
+	}
+	memset(&wire, 0, sizeof(wire));
+	ret = rs_tcp_heartbeat(&link->hb.tcp, READ_ONCE(link->hb_raddr),
+			       READ_ONCE(link->hb_rkey), &wire, sizeof(wire));
+	if (ret) {
+		rs_tcp_detach(&link->hb.tcp);
+		atomic_set(&link->hb.state, RS_QP_OFF);
+		rs_hb_note(link, false, 0, 0);
+		return;
+	}
+	rs_hb_note(link, true, wire.tick, wire.boot);
+}
+
 static void rs_hb_work(struct work_struct *work)
 {
 	struct rs_link *link = container_of(to_delayed_work(work), struct rs_link,
@@ -2387,6 +3269,11 @@ static void rs_hb_work(struct work_struct *work)
 		goto out;
 	if (rs_map_node_state(link->node_id) == RS_NODE_DEAD)
 		goto out;
+	if (unlikely(!rs_xport_rdma())) {
+		if (link->chunk_mb && READ_ONCE(link->hb_raddr))
+			rs_hb_tcp(link);
+		goto sched;
+	}
 	if (READ_ONCE(link->hb_drop)) {
 		WRITE_ONCE(link->hb_drop, false);
 		link->hb_posted = false;
@@ -2426,6 +3313,7 @@ static void rs_hb_work(struct work_struct *work)
 		else
 			link->hb_posted = true;
 	}
+sched:
 	if (!READ_ONCE(link->stop) && READ_ONCE(link->hb_on) &&
 	    rs_map_node_state(link->node_id) != RS_NODE_DEAD)
 		mod_delayed_work(roswap_cm, &link->hb_dwork,
@@ -2652,6 +3540,24 @@ int roswap_chunk_update(u16 node_id, u32 local_gid, u32 epoch, u64 base,
 u32 roswap_hedge_sent(void)
 {
 	return atomic_read(&rs_hedge_sent);
+}
+
+int roswap_grow(u32 capacity_mb)
+{
+	int ret = rs_map_grow(capacity_mb);
+
+	if (ret)
+		return ret;
+	rs_capacity_mb = capacity_mb;
+	if (roswap_disk)
+		set_capacity(roswap_disk,
+			     (sector_t)capacity_mb << (20 - SECTOR_SHIFT));
+	return 0;
+}
+
+u32 roswap_rebuild_mbps(void)
+{
+	return READ_ONCE(rebuild_mbps);
 }
 
 u32 roswap_hedge_won(void)
@@ -2999,6 +3905,10 @@ static int rs_add_dev_ip(const char *text)
 	dev->src.sin_addr.s_addr = ip;
 	dev->numa = dev_to_node(&pd->device->dev);
 	dev->send_depth = depth;
+	if (rs_scratch_init(dev)) {
+		ib_dealloc_pd(pd);
+		return -ENOMEM;
+	}
 	rs_nr_devs++;
 	return 0;
 }
@@ -3043,6 +3953,7 @@ static void rs_free_devs(void)
 	int i;
 
 	for (i = 0; i < rs_nr_devs; i++) {
+		rs_scratch_free(&rs_devs[i]);
 		if (rs_devs[i].pd)
 			ib_dealloc_pd(rs_devs[i].pd);
 	}
@@ -3070,6 +3981,14 @@ static int __init roswap_init(void)
 		qp_budget = 4096;
 	if (qp_budget < 2)
 		return -EINVAL;
+	if (!transport || !strcmp(transport, "rdma"))
+		rs_xport_kind = RS_XPORT_RDMA;
+	else if (!strcmp(transport, "tcp"))
+		rs_xport_kind = RS_XPORT_TCP;
+	else {
+		pr_err("transport must be rdma or tcp\n");
+		return -EINVAL;
+	}
 	rs_capacity_mb = capacity_mb ? capacity_mb : chunk_size_mb;
 	if (!rs_capacity_mb) {
 		pr_err("capacity_mb must be non-zero\n");
@@ -3135,8 +4054,9 @@ static int __init roswap_init(void)
 		pr_err("genl register failed: %d\n", ret);
 		goto err_disk;
 	}
-	pr_info("added /dev/roswap0, major %d, %u MiB, %d qp sets\n",
-		roswap_major_id, rs_capacity_mb, rs_nr_sets);
+	pr_info("added /dev/roswap0, major %d, %u MiB, %d qp sets, %s\n",
+		roswap_major_id, rs_capacity_mb, rs_nr_sets,
+		rs_xport_rdma() ? "rdma" : "tcp");
 	return 0;
 
 err_disk:

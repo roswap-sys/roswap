@@ -84,6 +84,13 @@ struct rs_map {
 	spinlock_t prot_lock;
 	u8 prot;
 	u8 frozen;
+	u8 importing;
+	u8 resizing;
+#ifdef RS_MAP_TEST
+	unsigned long long dirty;
+#else
+	atomic64_t dirty;
+#endif
 	int binding;
 	bool counters;
 	u8 *sstate;
@@ -93,6 +100,17 @@ struct rs_map {
 };
 
 #define RS_S_SHORT		0x80
+
+static void rs_map_touch(struct rs_map *m)
+{
+	if (!m)
+		return;
+#ifdef RS_MAP_TEST
+	__atomic_add_fetch(&m->dirty, 1, __ATOMIC_RELAXED);
+#else
+	atomic64_inc(&m->dirty);
+#endif
+}
 
 void rs_hb_step(u32 state, u32 misses, u64 prev_tick, u64 tick, u64 expect_boot,
 		u64 boot, bool completed, u32 miss_limit, struct rs_hb_view *out)
@@ -378,13 +396,26 @@ static void rs_reserve_reset(void)
 #endif
 }
 
-static u32 rs_reserve_held(void)
+/* Caller holds rcu_read_lock(); locs of retired chunks are not capacity. */
+static u32 rs_reserve_held(struct rs_map *m)
 {
+	unsigned long flags;
 	u32 n = 0;
-	int i;
+	int i, j;
 
-	for (i = 0; i < rs_reserve_nr(); i++)
-		n += READ_ONCE(rs_reserve_at(i)->n);
+	for (i = 0; i < rs_reserve_nr(); i++) {
+		struct rs_reserve *r = rs_reserve_at(i);
+
+		spin_lock_irqsave(&r->lock, flags);
+		for (j = 0; j < r->n; j++) {
+			struct rs_chunk *c;
+
+			c = xa_load(&m->chunks, r->loc[j] >> RS_EXT_IDX_BITS);
+			if (c && !c->retired)
+				n++;
+		}
+		spin_unlock_irqrestore(&r->lock, flags);
+	}
 	return n;
 }
 
@@ -898,7 +929,21 @@ static void rs_unbind_extent(struct rs_map *m, struct rs_extent *ext)
 		rs_release_loc(m, loc1);
 }
 
-static int rs_activate_locked(struct rs_map *m, u32 slot, struct rs_copies *out)
+/* Undo a successful rs_activate_locked; @prev is the state it replaced. */
+static void rs_deactivate_locked(struct rs_map *m, u32 slot, u8 prev)
+{
+	struct rs_extent *ext = &m->extents[slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT)];
+
+	WRITE_ONCE(m->sstate[slot], prev);
+	if (prev & RS_S_USED)
+		return;
+	percpu_counter_dec(&m->used_slots);
+	if (atomic_dec_return(&ext->used) == 0)
+		rs_unbind_extent(m, ext);
+}
+
+static int rs_activate_locked(struct rs_map *m, u32 slot, struct rs_copies *out,
+			      u8 *prev)
 {
 	u32 ext_i = slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT);
 	struct rs_extent *ext = &m->extents[ext_i];
@@ -906,12 +951,15 @@ static int rs_activate_locked(struct rs_map *m, u32 slot, struct rs_copies *out)
 	u8 state, neu, prot;
 	int ret;
 
+	if (READ_ONCE(m->importing) || READ_ONCE(m->resizing))
+		return -EBUSY;
 	state = READ_ONCE(m->sstate[slot]);
 	for (;;) {
 		if (state & RS_S_BUSY)
 			return -EBUSY;
-		neu = (state & (RS_S_C0 | RS_S_C1 | RS_S_SHORT | RS_S_USED)) |
-		      RS_S_USED | RS_S_BUSY;
+		/* LOST stays until finish_write so it can settle the counter. */
+		neu = (state & (RS_S_C0 | RS_S_C1 | RS_S_SHORT | RS_S_USED |
+				RS_S_LOST)) | RS_S_USED | RS_S_BUSY;
 		if (cmpxchg(&m->sstate[slot], state, neu) == state)
 			break;
 		state = READ_ONCE(m->sstate[slot]);
@@ -936,15 +984,30 @@ static int rs_activate_locked(struct rs_map *m, u32 slot, struct rs_copies *out)
 		m->frozen = 1;
 		spin_unlock_irqrestore(&m->prot_lock, flags);
 	}
+	*prev = state;
+	if (!out)
+		return 0;
 	ret = rs_emit_copies(m, ext, slot, rs_bound_mask(ext), out);
-	if (ret) {
-		WRITE_ONCE(m->sstate[slot], state);
-		if (!(state & RS_S_USED) && atomic_dec_return(&ext->used) == 0) {
-			percpu_counter_dec(&m->used_slots);
-			rs_unbind_extent(m, ext);
-		}
-	}
+	if (ret)
+		rs_deactivate_locked(m, slot, state);
 	return ret;
+}
+
+/* A range stays inside one extent and is at most RS_MAX_SEGS pages. */
+static int rs_range(struct rs_map *m, u64 off, u32 len, u32 *slot, u32 *n)
+{
+	int ret;
+
+	if (len > RS_MAX_SEGS * RS_PAGE_SIZE)
+		return -EINVAL;
+	ret = rs_slot(m, off, len, slot);
+	if (ret)
+		return ret;
+	*n = len >> RS_PAGE_SHIFT;
+	if ((*slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT)) !=
+	    ((*slot + *n - 1) >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT)))
+		return -EINVAL;
+	return 0;
 }
 
 static int rs_capacity_ok(u32 capacity_mb)
@@ -1318,55 +1381,122 @@ u32 rs_map_protection(void)
 	return m ? READ_ONCE(m->prot) : RS_PROT_SINGLE;
 }
 
-int rs_map_prepare_write(u64 off, u32 len, struct rs_copies *out)
+int rs_map_prepare_write_range(u64 off, u32 len, struct rs_copies *out)
 {
 	struct rs_map *m = rs_map;
+	u8 prev[RS_MAX_SEGS];
 	unsigned long flags;
-	u32 slot, ext_i;
+	u32 slot, ext_i, n, i;
 	int ret;
 
-	if (!m || !out || len != RS_PAGE_SIZE)
+	if (!m || !out)
 		return -EINVAL;
-	ret = rs_slot(m, off, len, &slot);
+	ret = rs_range(m, off, len, &slot, &n);
 	if (ret)
 		return ret;
 	ext_i = slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT);
 	spin_lock_irqsave(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
-	ret = rs_activate_locked(m, slot, out);
+	for (i = 0; i < n; i++) {
+		ret = rs_activate_locked(m, slot + i, i ? NULL : out, &prev[i]);
+		if (ret)
+			break;
+	}
+	if (ret) {
+		while (i--)
+			rs_deactivate_locked(m, slot + i, prev[i]);
+	}
 	spin_unlock_irqrestore(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
+	return ret;
+}
+
+int rs_map_prepare_write(u64 off, u32 len, struct rs_copies *out)
+{
+	if (len != RS_PAGE_SIZE)
+		return -EINVAL;
+	return rs_map_prepare_write_range(off, len, out);
+}
+
+static void rs_unbusy(struct rs_map *m, u32 slot)
+{
+	u8 state;
+
+	do {
+		state = READ_ONCE(m->sstate[slot]);
+		if (!(state & RS_S_BUSY))
+			return;
+	} while (cmpxchg(&m->sstate[slot], state, (u8)(state & ~RS_S_BUSY)) != state);
+}
+
+/*
+ * Locks every written page of the range. @zero_bm marks pages that read as
+ * zero and are not locked; @valid gets each locked page's copy bits. @out
+ * describes the first page for every copy any locked page holds.
+ */
+int rs_map_lookup_read_range(u64 off, u32 len, struct rs_copies *out,
+			     u32 *zero_bm, u8 *valid)
+{
+	struct rs_map *m = rs_map;
+	u32 slot, n, i, zero = 0;
+	u8 state, any = 0;
+	int ret;
+
+	if (!m || !out || !zero_bm || !valid)
+		return -EINVAL;
+	ret = rs_range(m, off, len, &slot, &n);
+	if (ret)
+		return ret;
+	for (i = 0; i < n; i++) {
+		valid[i] = 0;
+		do {
+			state = READ_ONCE(m->sstate[slot + i]);
+			if (!(state & RS_S_USED) || (state & RS_S_ZERO)) {
+				zero |= 1u << i;
+				break;
+			}
+			if (state & RS_S_BUSY) {
+				ret = -EBUSY;
+				goto undo;
+			}
+			if (state & RS_S_LOST) {
+				ret = -EIO;
+				goto undo;
+			}
+		} while (cmpxchg(&m->sstate[slot + i], state,
+				 (u8)(state | RS_S_BUSY)) != state);
+		if (zero & (1u << i))
+			continue;
+		valid[i] = state & (RS_S_C0 | RS_S_C1);
+		any |= valid[i];
+	}
+	*zero_bm = zero;
+	if (zero == (u32)((1ull << n) - 1))
+		return RS_MAP_ZERO;
+	ret = rs_emit_copies(m, &m->extents[slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT)],
+			     slot, any, out);
+	for (i = 0; !ret && i < n; i++) {
+		valid[i] &= out->mask;
+		if (!(zero & (1u << i)) && !valid[i])
+			ret = -EIO;
+	}
+	i = n;
+	if (!ret)
+		return 0;
+undo:
+	while (i--) {
+		if (!(zero & (1u << i)))
+			rs_unbusy(m, slot + i);
+	}
 	return ret;
 }
 
 int rs_map_lookup_read(u64 off, u32 len, struct rs_copies *out)
 {
-	struct rs_map *m = rs_map;
-	struct rs_extent *ext;
-	u32 slot, ext_i;
-	u8 state;
-	int ret;
+	u32 zero;
+	u8 valid;
 
-	if (!m || !out || len != RS_PAGE_SIZE)
+	if (len != RS_PAGE_SIZE)
 		return -EINVAL;
-	ret = rs_slot(m, off, len, &slot);
-	if (ret)
-		return ret;
-	do {
-		state = READ_ONCE(m->sstate[slot]);
-		if (!(state & RS_S_USED) || (state & RS_S_ZERO))
-			return RS_MAP_ZERO;
-		if (state & RS_S_LOST)
-			return -EIO;
-		if (state & RS_S_BUSY)
-			return -EBUSY;
-	} while (cmpxchg(&m->sstate[slot], state, (u8)(state | RS_S_BUSY)) != state);
-	ext_i = slot >> (RS_EXTENT_SHIFT - RS_PAGE_SHIFT);
-	ext = &m->extents[ext_i];
-	ret = rs_emit_copies(m, ext, slot, state & (RS_S_C0 | RS_S_C1), out);
-	if (ret || !out->mask) {
-		rs_map_finish(off);
-		return ret ? ret : -EIO;
-	}
-	return 0;
+	return rs_map_lookup_read_range(off, len, out, &zero, &valid);
 }
 
 static void rs_account_discard(struct rs_map *m, struct rs_extent *ext, u8 state)
@@ -1439,6 +1569,7 @@ int rs_map_discard(u64 off, u32 len)
 		slot += chunk;
 		n -= chunk;
 	}
+	rs_map_touch(m);
 	return 0;
 }
 
@@ -1467,7 +1598,7 @@ void rs_map_finish_write(u64 off, u8 ok_mask)
 	unsigned long flags;
 	u32 slot, ext_i;
 	u8 state, neu, bound, wanted, valid;
-	bool short_old, short_new;
+	bool short_old, short_new, lost_old, lost_new;
 
 	if (!m || (off & (RS_PAGE_SIZE - 1)))
 		return;
@@ -1478,35 +1609,65 @@ void rs_map_finish_write(u64 off, u8 ok_mask)
 	spin_lock_irqsave(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
 	do {
 		state = READ_ONCE(m->sstate[slot]);
-		short_old = false;
+		short_old = state & RS_S_SHORT;
+		lost_old = state & RS_S_LOST;
 		short_new = false;
+		lost_new = false;
 		if (!(state & RS_S_USED)) {
 			neu = state & (u8)~RS_S_BUSY;
 		} else {
 			ext = &m->extents[ext_i];
 			bound = rs_bound_mask(ext);
 			wanted = rs_wanted_mask(m, bound);
-			valid = ok_mask & bound & (RS_S_C0 | RS_S_C1);
 			/* A completion that lands after DEAD must not put the
 			 * dead copy back, and must not clear RS_S_LOST.
 			 */
-			if ((state & RS_S_LOST) && !valid) {
+			valid = ok_mask & bound & (RS_S_C0 | RS_S_C1);
+			if (lost_old && !valid) {
+				lost_new = true;
 				neu = RS_S_USED | RS_S_LOST;
 			} else {
-				short_old = state & RS_S_SHORT;
 				short_new = valid != wanted;
 				neu = RS_S_USED | valid | (short_new ? RS_S_SHORT : 0);
 			}
 		}
 	} while (cmpxchg(&m->sstate[slot], state, neu) != state);
-	if ((state & RS_S_USED) && short_new && !short_old)
-		percpu_counter_inc(&m->degraded_slots);
-	else if ((state & RS_S_USED) && !short_new && short_old &&
-		 percpu_counter_sum(&m->degraded_slots) > 0)
-		percpu_counter_dec(&m->degraded_slots);
+	if (state & RS_S_USED) {
+		if (short_new && !short_old)
+			percpu_counter_inc(&m->degraded_slots);
+		else if (!short_new && short_old &&
+			 percpu_counter_sum(&m->degraded_slots) > 0)
+			percpu_counter_dec(&m->degraded_slots);
+		if (lost_new && !lost_old)
+			percpu_counter_inc(&m->lost_slots);
+		else if (!lost_new && lost_old &&
+			 percpu_counter_sum(&m->lost_slots) > 0)
+			percpu_counter_dec(&m->lost_slots);
+	}
 	if (short_new)
 		WRITE_ONCE(m->extents[ext_i].short_hint, 1);
 	spin_unlock_irqrestore(&rs_ext_locks[ext_i & (RS_EXT_LOCKS - 1)], flags);
+	if (state & RS_S_USED)
+		rs_map_touch(m);
+}
+
+void rs_map_finish_write_range(u64 off, u32 len, u8 ok_mask)
+{
+	u32 i;
+
+	for (i = 0; i < len; i += RS_PAGE_SIZE)
+		rs_map_finish_write(off + i, ok_mask);
+}
+
+/* Unlock the pages a range lookup or prepare locked; @zero_bm pages were not. */
+void rs_map_finish_range(u64 off, u32 len, u32 zero_bm)
+{
+	u32 i;
+
+	for (i = 0; i < len >> RS_PAGE_SHIFT; i++) {
+		if (!(zero_bm & (1u << i)))
+			rs_map_finish(off + ((u64)i << RS_PAGE_SHIFT));
+	}
 }
 
 static u32 *rs_ext_loc(struct rs_extent *ext, u8 which)
@@ -1891,6 +2052,7 @@ int rs_map_node_kill(u16 node_id, u32 *lost_new)
 	}
 	if (lost_new)
 		*lost_new = lost_total;
+	rs_map_touch(m);
 	return 0;
 }
 
@@ -1992,11 +2154,251 @@ int rs_map_node_del(u16 node_id)
 	return 0;
 }
 
+static int rs_pin_ext(struct rs_map *m, u16 node_id, u32 local_gid, u16 ext, u32 *loc)
+{
+	struct rs_node *node;
+	struct rs_chunk *c;
+	unsigned long flags;
+
+	rcu_read_lock();
+	node = xa_load(&m->nodes, node_id);
+	c = node ? xa_load(&node->by_local, local_gid) : NULL;
+	rcu_read_unlock();
+	if (!c || c->retired)
+		return -ENOENT;
+	if (ext >= c->nr_ext)
+		return -EINVAL;
+	spin_lock_irqsave(&node->lock, flags);
+	if (!rs_bit(c->bm, ext)) {
+		int was = atomic_dec_return(&c->free_ext);
+
+		rs_bit_set(c->bm, ext);
+		if (was == 0 && !list_empty(&c->free_link))
+			list_del_init(&c->free_link);
+		atomic_dec(&node->free_ext);
+	}
+	spin_unlock_irqrestore(&node->lock, flags);
+	*loc = (c->global_gid << RS_EXT_IDX_BITS) | ext;
+	return 0;
+}
+
+static int rs_loc_id(struct rs_map *m, u32 loc, u16 *node, u32 *local, u16 *ext)
+{
+	struct rs_chunk *c;
+	u32 gid, idx;
+
+	if (loc == RS_LOC_NONE) {
+		*node = RS_MAP_NODE_NONE;
+		*local = 0;
+		*ext = 0;
+		return 0;
+	}
+	gid = loc >> RS_EXT_IDX_BITS;
+	idx = loc & (RS_MAX_EXT_PER_CHUNK - 1);
+	rcu_read_lock();
+	c = xa_load(&m->chunks, gid);
+	if (!c || idx >= c->nr_ext) {
+		rcu_read_unlock();
+		return -EIO;
+	}
+	*node = c->node_id;
+	*local = c->local_gid;
+	*ext = (u16)idx;
+	rcu_read_unlock();
+	return 0;
+}
+
+u64 rs_map_epoch(void)
+{
+	struct rs_map *m = rs_map;
+
+	if (!m)
+		return 0;
+#ifdef RS_MAP_TEST
+	return __atomic_load_n(&m->dirty, __ATOMIC_RELAXED);
+#else
+	return atomic64_read(&m->dirty);
+#endif
+}
+
+int rs_map_export(u32 cursor, struct rs_map_rec *out, u32 cap, u32 *n, u32 *next)
+{
+	struct rs_map *m = rs_map;
+	u32 i, filled = 0;
+
+	if (!m || !out || !n || !next)
+		return -EINVAL;
+	if (cursor > m->nr_extents)
+		return -EINVAL;
+	for (i = cursor; i < m->nr_extents; i++) {
+		struct rs_extent *ext = &m->extents[i];
+		struct rs_map_rec *rec;
+		unsigned long flags;
+		u32 page;
+		int ret;
+
+		if (filled == cap)
+			break;
+		if (atomic_read(&ext->used) <= 0)
+			continue;
+		rec = &out[filled];
+		memset(rec, 0, sizeof(*rec));
+		spin_lock_irqsave(&rs_ext_locks[i & (RS_EXT_LOCKS - 1)], flags);
+		if (atomic_read(&ext->used) <= 0) {
+			spin_unlock_irqrestore(&rs_ext_locks[i & (RS_EXT_LOCKS - 1)], flags);
+			continue;
+		}
+		rec->index = i;
+		ret = rs_loc_id(m, READ_ONCE(ext->loc0), &rec->node0, &rec->local0,
+				&rec->ext0);
+		if (!ret)
+			ret = rs_loc_id(m, READ_ONCE(ext->loc1), &rec->node1,
+					&rec->local1, &rec->ext1);
+		if (!ret) {
+			for (page = 0; page < RS_EXTENT_PAGES; page++)
+				rec->state[page] = READ_ONCE(m->sstate[(u64)i * RS_EXTENT_PAGES + page]) &
+						   (u8)~RS_S_BUSY;
+		}
+		spin_unlock_irqrestore(&rs_ext_locks[i & (RS_EXT_LOCKS - 1)], flags);
+		if (ret)
+			return ret;
+		filled++;
+	}
+	*n = filled;
+	*next = i;
+	return 0;
+}
+
+int rs_map_import_begin(void)
+{
+	struct rs_map *m = rs_map;
+
+	if (!m)
+		return -ENODEV;
+	if (!READ_ONCE(m->importing) && percpu_counter_sum(&m->used_slots))
+		return -EBUSY;
+	WRITE_ONCE(m->importing, 1);
+	return 0;
+}
+
+void rs_map_import_finish(void)
+{
+	struct rs_map *m = rs_map;
+
+	if (m)
+		WRITE_ONCE(m->importing, 0);
+}
+
+int rs_map_import(const struct rs_map_rec *rec)
+{
+	struct rs_map *m = rs_map;
+	struct rs_extent *ext;
+	u32 loc0 = RS_LOC_NONE, loc1 = RS_LOC_NONE;
+	u32 page, nused = 0, ndeg = 0, nlost = 0;
+	int ret;
+
+	if (!m || !rec || !READ_ONCE(m->importing))
+		return -EINVAL;
+	if (rec->index >= m->nr_extents || rec->node0 == RS_MAP_NODE_NONE)
+		return -EINVAL;
+	ret = rs_pin_ext(m, rec->node0, rec->local0, rec->ext0, &loc0);
+	if (ret)
+		return ret;
+	if (rec->node1 != RS_MAP_NODE_NONE) {
+		ret = rs_pin_ext(m, rec->node1, rec->local1, rec->ext1, &loc1);
+		if (ret)
+			return ret;
+	}
+	ext = &m->extents[rec->index];
+	if (READ_ONCE(ext->loc0) != RS_LOC_NONE) {
+		if (READ_ONCE(ext->loc0) == loc0 && READ_ONCE(ext->loc1) == loc1)
+			return 0;
+		return -EBUSY;
+	}
+	for (page = 0; page < RS_EXTENT_PAGES; page++) {
+		u8 state = rec->state[page] & (u8)~RS_S_BUSY;
+		u32 slot = rec->index * RS_EXTENT_PAGES + page;
+
+		WRITE_ONCE(m->sstate[slot], state);
+		if (!(state & RS_S_USED))
+			continue;
+		nused++;
+		if (state & RS_S_SHORT)
+			ndeg++;
+		if (state & RS_S_LOST)
+			nlost++;
+	}
+	WRITE_ONCE(ext->loc0, loc0);
+	WRITE_ONCE(ext->loc1, loc1);
+	atomic_set(&ext->used, (int)nused);
+	if (ndeg)
+		WRITE_ONCE(ext->short_hint, 1);
+	percpu_counter_add(&m->used_slots, nused);
+	percpu_counter_add(&m->degraded_slots, ndeg);
+	percpu_counter_add(&m->lost_slots, nlost);
+	rs_map_touch(m);
+	return 0;
+}
+
+int rs_map_grow(u32 capacity_mb)
+{
+	struct rs_map *m = rs_map;
+	struct rs_extent *ext;
+	u8 *slots;
+	u64 nr_slots;
+	u32 i;
+	int ret;
+
+	if (!m)
+		return -ENODEV;
+	ret = rs_capacity_ok(capacity_mb);
+	if (ret)
+		return ret;
+	if (capacity_mb < m->nr_extents)
+		return -EINVAL;
+	if (capacity_mb == m->nr_extents)
+		return 0;
+	WRITE_ONCE(m->resizing, 1);
+	if (percpu_counter_sum(&m->used_slots) || READ_ONCE(m->binding) ||
+	    READ_ONCE(m->importing)) {
+		WRITE_ONCE(m->resizing, 0);
+		return -EBUSY;
+	}
+	nr_slots = (u64)capacity_mb << (RS_EXTENT_SHIFT - RS_PAGE_SHIFT);
+	slots = kvzalloc((size_t)nr_slots, GFP_KERNEL);
+	ext = kvcalloc(capacity_mb, sizeof(*ext), GFP_KERNEL);
+	if (!slots || !ext) {
+		kvfree(slots);
+		kvfree(ext);
+		WRITE_ONCE(m->resizing, 0);
+		return -ENOMEM;
+	}
+	memcpy(slots, m->sstate, (size_t)m->nr_slots);
+	memcpy(ext, m->extents, (size_t)m->nr_extents * sizeof(*ext));
+	for (i = m->nr_extents; i < capacity_mb; i++) {
+		ext[i].loc0 = RS_LOC_NONE;
+		ext[i].loc1 = RS_LOC_NONE;
+		atomic_set(&ext[i].used, 0);
+	}
+	kvfree(m->sstate);
+	kvfree(m->extents);
+	m->sstate = slots;
+	m->extents = ext;
+	m->nr_slots = nr_slots;
+	m->nr_extents = capacity_mb;
+	WRITE_ONCE(m->resizing, 0);
+	rs_map_touch(m);
+	return 0;
+}
+
+static_assert(RS_EXTENT_PAGES == RS_MAP_REC_PAGES, "extent page count");
+static_assert(sizeof(struct rs_map_rec) == 276, "map record size");
+
 void rs_map_stats(struct rs_map_stats *out)
 {
 	struct rs_map *m = rs_map;
 	unsigned long idx = 0;
-	u32 chunks = 0, nodes = 0, free_ext = 0;
+	u32 chunks = 0, nodes = 0, free_ext = 0, remote = 0;
 
 	memset(out, 0, sizeof(*out));
 	if (!m)
@@ -2009,6 +2411,8 @@ void rs_map_stats(struct rs_map_stats *out)
 			break;
 		chunks++;
 		free_ext += (u32)atomic_read(&c->free_ext);
+		if (!c->retired)
+			remote += c->nr_ext;
 		if (idx == ULONG_MAX)
 			break;
 		idx++;
@@ -2024,12 +2428,15 @@ void rs_map_stats(struct rs_map_stats *out)
 			break;
 		idx++;
 	}
+	free_ext += rs_reserve_held(m);
 	rcu_read_unlock();
 	out->nr_slots = m->nr_slots > U32_MAX ? U32_MAX : (u32)m->nr_slots;
 	out->used_slots = (u32)percpu_counter_sum(&m->used_slots);
 	out->nr_chunks = chunks;
 	out->nr_nodes = nodes;
-	out->free_extents = free_ext + rs_reserve_held();
+	out->free_extents = free_ext;
+	out->remote_extents = remote;
+	out->bound_extents = remote > free_ext ? remote - free_ext : 0;
 	out->degraded_slots = (u32)percpu_counter_sum(&m->degraded_slots);
 	out->lost_slots = (u32)percpu_counter_sum(&m->lost_slots);
 }

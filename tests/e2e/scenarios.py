@@ -21,6 +21,7 @@ from env import (
     port_listening,
     say,
     setup_rxe,
+    swapoff_roswap,
     wait_until,
 )
 from genl import (
@@ -31,6 +32,7 @@ from genl import (
     RS_A_RADDR,
     RS_CMD_CHUNK_ADD,
     RS_CMD_NODE_SET_STATE,
+    RS_EVT_CHUNK_LOW,
     RS_EVT_NODE_STATE,
     GenlError,
     GenlEvents,
@@ -49,6 +51,10 @@ SCENARIOS = (
     "dead",
     "robust",
     "rebuild",
+    "overcommit",
+    "multipage",
+    "tcp",
+    "persist",
 )
 
 
@@ -84,6 +90,32 @@ def scenario_swap(c: Cluster) -> None:
         subprocess.run(["cat", "/proc/swaps"], check=False)
         raise E2EError(f"/dev/roswap0 was not used for swap (peak Used {peak} KiB)")
     say(f"swap passed, peak {peak} KiB")
+    _swap_mthp(c)
+
+
+MTHP_64K = "/sys/kernel/mm/transparent_hugepage/hugepages-64kB/enabled"
+
+
+def _swap_mthp(c: Cluster) -> None:
+    """6.10+ swaps 64 KiB folios out whole; rerun the swap check with them on."""
+    try:
+        with open(MTHP_64K, encoding="ascii") as f:
+            old = re.search(r"\[(\w+)\]", f.read())
+    except OSError:
+        say("no 64 KiB mTHP on this kernel, skipping the folio swap pass")
+        return
+    with open(MTHP_64K, "w", encoding="ascii") as f:
+        f.write("always")
+    try:
+        proc = c.memhold("-m", "96m", "-i", "1", "-n", "4")
+        peak = c.watch_swap(proc)
+        rc = proc.wait()
+        if rc != 0:
+            raise E2EError(f"memhold with 64 KiB folios failed, exit code {rc}")
+        say(f"swap with 64 KiB folios passed, peak {peak} KiB")
+    finally:
+        with open(MTHP_64K, "w", encoding="ascii") as f:
+            f.write(old.group(1) if old else "never")
 
 
 def scenario_params(c: Cluster) -> None:
@@ -108,6 +140,8 @@ def scenario_params(c: Cluster) -> None:
         raise E2EError("capacity_mb 0 was accepted")
     say("invalid protection")
     c.insmod_fails("protection=mirror")
+    say("invalid transport")
+    c.insmod_fails("transport=udp")
     say("queue_depth bounds")
     c.insmod_fails("queue_depth=0")
     c.insmod_fails("queue_depth=5000")
@@ -328,7 +362,7 @@ def scenario_suspect(c: Cluster) -> None:
         raise E2EError("a short freeze was judged dead")
     if c.stats().lost != 0:
         raise E2EError("suspect lost pages")
-    subprocess.run(["swapoff", "/dev/roswap0"], check=True)
+    swapoff_roswap()
     subprocess.run(
         ["dd", "if=/dev/urandom", "of=/dev/roswap0", "bs=4096", "count=256", "seek=256",
          "oflag=direct", "conv=fsync", "status=none"],
@@ -385,6 +419,87 @@ def scenario_dead(c: Cluster) -> None:
     if read.returncode == 0:
         raise E2EError("read of a lost page succeeded")
     say("dead passed")
+
+
+def _queue_attr(name: str) -> int:
+    with open(f"/sys/block/roswap0/queue/{name}", encoding="ascii") as f:
+        return int(f.read().split()[0])
+
+
+def _write_ios() -> tuple[int, int]:
+    with open("/sys/block/roswap0/stat", encoding="ascii") as f:
+        fields = [int(v) for v in f.read().split()]
+    return fields[4], fields[6]
+
+
+def scenario_tcp(c: Cluster) -> None:
+    c.bring_up(transport="tcp")
+    say("tcp single copy, including a multi-page readback")
+    c.blkcheck()
+    c.blkcheck("--mode", "multi")
+    expect = c.write_pattern(count=64)
+    if c.read_hash(count=64) != expect:
+        raise E2EError("tcp readback mismatch")
+    c.stop_stack()
+    say("tcp replica2 keeps the pages after one provider dies")
+    c.bring_up(providers=2, protection="replica2", transport="tcp", dead_after=8)
+    expect = c.write_pattern(count=128)
+    c.kill_provider(2)
+    c.wait_state(2, "dead", 20)
+    if c.read_hash(count=128) != expect:
+        raise E2EError("tcp replica readback mismatch")
+    if c.stats().lost != 0:
+        raise E2EError(f"tcp lost pages ({c.stats().lost})")
+    c.stop_stack()
+    say("tcp rebuild copies a dead replica onto the remaining node")
+    c.bring_up(providers=3, protection="replica2", transport="tcp", dead_after=8)
+    pages = 256
+    expect = c.write_pattern(count=pages)
+    if c.stats().degraded != 0:
+        raise E2EError(f"a three-node tcp write came back short ({c.stats().degraded})")
+    c.kill_provider(2)
+    c.wait_state(2, "dead", 20)
+    wait_until("tcp degraded pages rebuilt", 30, lambda: c.stats().degraded == 0)
+    if c.stats().lost != 0:
+        raise E2EError(f"tcp rebuild lost pages ({c.stats().lost})")
+    c.kill_provider(1)
+    c.wait_state(1, "dead", 20)
+    if c.stats().lost != 0:
+        raise E2EError(f"tcp pages were lost after rebuild ({c.stats().lost})")
+    if c.read_hash(count=pages) != expect:
+        raise E2EError("tcp rebuilt copies do not hold the written data")
+    say("tcp passed")
+
+
+def scenario_multipage(c: Cluster) -> None:
+    c.bring_up(providers=2, protection="replica2", dead_after=10)
+    say("queue takes 64 KiB requests that stay inside one extent")
+    if _queue_attr("max_hw_sectors_kb") != 64:
+        raise E2EError(f"max_hw_sectors_kb {_queue_attr('max_hw_sectors_kb')}, want 64")
+    if _queue_attr("chunk_sectors") != 2048:
+        raise E2EError(f"chunk_sectors {_queue_attr('chunk_sectors')}, want 2048")
+    ios0, sectors0 = _write_ios()
+    c.blkcheck("--mode", "multi")
+    ios1, sectors1 = _write_ios()
+    ios, sectors = ios1 - ios0, sectors1 - sectors0
+    if ios == 0 or sectors // ios < 64:
+        raise E2EError(f"multi wrote {sectors} sectors in {ios} requests, want 32 KiB average")
+    say(f"multi wrote {sectors} sectors in {ios} requests")
+    c.blkcheck("--mode", "stress", "-t", "4", "-s", "16", "-d", "2")
+    c.blkcheck("--mode", "multi")
+    say("one replica dead, ranges still read from the survivor")
+    c.kill_provider(2)
+    c.wait_state(2, "dead", 20)
+    c.blkcheck("--mode", "multiread")
+    if c.stats().lost != 0:
+        raise E2EError(f"multipage lost pages ({c.stats().lost})")
+    say("one SGE per WR splits each copy into a chain")
+    c.stop_stack()
+    c.bring_up(providers=2, protection="replica2", extra=("sge_limit=1",))
+    c.blkcheck("--mode", "stress", "-t", "4", "-s", "16", "-d", "2")
+    c.blkcheck("--mode", "multi")
+    c.blkcheck("--mode", "multiread")
+    say("multipage passed")
 
 
 def scenario_robust(c: Cluster) -> None:
@@ -474,6 +589,114 @@ def scenario_rebuild(c: Cluster) -> None:
     if c.read_hash(count=pages) != expect:
         raise E2EError("rebuilt copies do not hold the written data")
     say("rebuild passed")
+
+
+def _write_page(seek: int) -> bool:
+    proc = subprocess.run(
+        [
+            "dd",
+            "if=/dev/urandom",
+            "of=/dev/roswap0",
+            "bs=4096",
+            "count=1",
+            f"seek={seek}",
+            "oflag=direct",
+            "status=none",
+        ],
+        check=False,
+        capture_output=True,
+    )
+    return proc.returncode == 0
+
+
+def scenario_overcommit(c: Cluster) -> None:
+    c.bring_up(capacity_mb=256, extra=("low_watermark_pct=10",))
+    st = c.stats()
+    remote = st.remote
+    if remote == 0 or remote * 2 > st.nr_slots // 256:
+        raise E2EError(f"want a device at least twice the remote pool, got {remote} extents")
+    if st.bound != 0:
+        raise E2EError(f"a fresh device has {st.bound} bound extents")
+    say(f"binding all {remote} remote extents one page at a time")
+    watcher = GenlEvents()
+    try:
+        for i in range(remote):
+            if not _write_page(i * 256):
+                raise E2EError(f"write to extent {i} of {remote} failed")
+        low = None
+        deadline = time.monotonic() + 10
+        while low is None and time.monotonic() < deadline:
+            ev = watcher.poll(200)
+            if ev is not None and ev.cmd == RS_EVT_CHUNK_LOW:
+                low = ev
+    finally:
+        watcher.close()
+    if low is None:
+        raise E2EError("no chunk-low event after the remote pool filled")
+    if low.free_pct >= 10:
+        raise E2EError(f"chunk-low fired at {low.free_pct}% free")
+    st = c.stats()
+    if st.bound != remote:
+        raise E2EError(f"bound {st.bound} of {remote} extents after filling")
+    say("a write past the remote pool fails instead of hanging")
+    if _write_page(remote * 256):
+        raise E2EError("a write beyond the remote pool succeeded")
+    say("discard returns the extents")
+    subprocess.run(["blkdiscard", "-o", "0", "-l", str(remote << 20), "/dev/roswap0"], check=True)
+    if not _write_page(0):
+        raise E2EError("write after discard failed")
+    st = c.stats()
+    if st.bound != 1:
+        raise E2EError(f"bound {st.bound} extents after discard and one write, want 1")
+    say("overcommit passed")
+
+
+def scenario_persist(c: Cluster) -> None:
+    path = c.log_dir / "map.bin"
+    cfg = c.log_dir / "controller.toml"
+    text = cfg.read_text()
+    if "map_path" not in text:
+        cfg.write_text(text.rstrip() + f'\nmap_path = "{path}"\n')
+    c.bring_up()
+    say("write a pattern, then reload the module")
+    c.blkcheck("--mode", "multi")
+    used = c.stats().used_slots
+    if used == 0:
+        raise E2EError("persist wrote no pages")
+
+    def checkpoint_ready() -> bool:
+        return path.exists() and path.stat().st_size > 32
+
+    try:
+        wait_until("map checkpoint", 8, checkpoint_ready)
+    except E2EError:
+        proc = c.procs.get("controller")
+        if proc is None or proc.poll() is not None:
+            code = None if proc is None else proc.returncode
+            raise E2EError(f"controller exited {code} before the checkpoint") from None
+        detail = ""
+        try:
+            with open(f"/proc/{proc.pid}/wchan", encoding="ascii", errors="replace") as wchan:
+                detail = f" wchan={wchan.read().strip()}"
+            with open(f"/proc/{proc.pid}/stack", encoding="ascii", errors="replace") as stack:
+                detail += " stack=" + " | ".join(stack.read().split())
+        except OSError as err:
+            detail = f" ({err})"
+        raise E2EError(f"controller {proc.pid} did not checkpoint.{detail}") from None
+    c._stop_key("controller")
+    c.unload()
+    c.load()
+    c.start_controller()
+
+    def restored() -> bool:
+        try:
+            return c.stats().used_slots >= used
+        except (GenlError, OSError):
+            return False
+
+    wait_until("restored map", 30, restored)
+    c.blkcheck("--mode", "multiread")
+    say("persist passed")
 
 
 def run_named(name: str, c: Cluster) -> None:

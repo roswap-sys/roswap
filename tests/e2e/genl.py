@@ -33,6 +33,7 @@ RS_CMD_NODE_SET_STATE = 6
 RS_CMD_CHUNK_RETIRE = 7
 RS_EVT_NODE_STATE = 8
 RS_EVT_DATA_LOST = 9
+RS_EVT_CHUNK_LOW = 10
 
 RS_A_NODE_ID = 1
 RS_A_ADDR = 2
@@ -57,6 +58,9 @@ RS_A_HEDGE_WON = 23
 RS_A_KEY_WAIT = 24
 RS_A_REBUILT = 25
 RS_A_REBUILD_FAIL = 26
+RS_A_REMOTE_EXT = 27
+RS_A_BOUND_EXT = 28
+RS_A_LOW_PCT = 29
 
 STATE_NAME = {0: "up", 1: "suspect", 2: "dead"}
 
@@ -142,6 +146,8 @@ class Stats:
         self.key_wait = optional_u32(attrs, RS_A_KEY_WAIT)
         self.rebuilt = optional_u32(attrs, RS_A_REBUILT)
         self.rebuild_failed = optional_u32(attrs, RS_A_REBUILD_FAIL)
+        self.remote = optional_u32(attrs, RS_A_REMOTE_EXT)
+        self.bound = optional_u32(attrs, RS_A_BOUND_EXT)
         self.nodes = []
         raw = attrs.get(RS_A_NODE_LIST, b"")
         if len(raw) % 4:
@@ -152,12 +158,15 @@ class Stats:
 
 
 class Event:
-    def __init__(self, cmd: int, node_id: int, state: int = 0, boot_id: int = 0, lost: int = 0):
+    def __init__(
+        self, cmd: int, node_id: int, state: int = 0, boot_id: int = 0, lost: int = 0, free_pct: int = 0
+    ):
         self.cmd = cmd
         self.node_id = node_id
         self.state = state
         self.boot_id = boot_id
         self.lost = lost
+        self.free_pct = free_pct
 
     @property
     def state_name(self) -> str:
@@ -172,6 +181,8 @@ def parse_event(buf: bytes) -> Event | None:
         return None
     cmd = buf[NLMSG_HDRLEN]
     attrs = attr_map(buf[NLMSG_HDRLEN + GENL_HDRLEN : length])
+    if cmd == RS_EVT_CHUNK_LOW and RS_A_LOW_PCT in attrs:
+        return Event(cmd, 0, free_pct=need_u32(attrs, RS_A_LOW_PCT))
     if RS_A_NODE_ID not in attrs:
         return None
     node_id = need_u16(attrs, RS_A_NODE_ID)

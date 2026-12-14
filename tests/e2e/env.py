@@ -22,6 +22,7 @@ MEMHOLD = Path(os.environ.get("MEMHOLD", ROOT / "tools" / "memhold"))
 LATREAD = Path(os.environ.get("LATREAD", ROOT / "tools" / "latread"))
 KO = ROOT / "kernel" / "roswap.ko"
 CGROUP = Path("/sys/fs/cgroup/roswap-e2e")
+STACK_CGROUP = Path("/sys/fs/cgroup/roswap-e2e-stack")
 
 DMESG_BAD = (
     "circular locking dependency",
@@ -133,6 +134,78 @@ def dmesg_count(token: str, needle: str) -> int:
 
 
 def setup_memcg() -> None:
+    _cgroup_root()
+    CGROUP.mkdir(parents=True, exist_ok=True)
+    (CGROUP / "memory.max").write_text("64M\n")
+    swap_max = CGROUP / "memory.swap.max"
+    if swap_max.exists():
+        swap_max.write_text("128M\n")
+
+
+# /dev/roswap0 is the only swap on a test host, so global reclaim pushes any
+# page onto it: a killed provider's tmpfs chunks included. Those can never be
+# read back, and 5.15 swapoff spins forever in shmem_unuse on an unreadable
+# shmem page. Only the test memcg may swap while the stack is up.
+_swap_fence: dict[Path, str] = {}
+
+
+def stack_cgroup() -> Path:
+    """cgroup for controller and providers; their tmpfs chunks never swap."""
+    _cgroup_root()
+    STACK_CGROUP.mkdir(parents=True, exist_ok=True)
+    swap_max = STACK_CGROUP / "memory.swap.max"
+    if swap_max.exists():
+        swap_max.write_text("0\n")
+    return STACK_CGROUP
+
+
+def join_stack_cgroup() -> None:
+    """preexec_fn for daemons; runs in the child before exec."""
+    with open(STACK_CGROUP / "cgroup.procs", "w", encoding="ascii") as procs:
+        procs.write(str(os.getpid()))
+
+
+def fence_swap() -> None:
+    root = _cgroup_root()
+    for child in root.iterdir():
+        knob = child / "memory.swap.max"
+        if child in (CGROUP, STACK_CGROUP) or knob in _swap_fence or not knob.exists():
+            continue
+        try:
+            old = knob.read_text().strip()
+            knob.write_text("0\n")
+        except OSError:
+            continue
+        _swap_fence[knob] = old
+
+
+def unfence_swap() -> None:
+    for knob, old in list(_swap_fence.items()):
+        try:
+            knob.write_text(old + "\n")
+        except OSError:
+            pass
+        del _swap_fence[knob]
+
+
+def swapoff_roswap(timeout: float = 60) -> None:
+    """swapoff that reports a stuck kernel loop instead of hanging the run."""
+    try:
+        if "/dev/roswap0" not in Path("/proc/swaps").read_text():
+            return
+    except OSError:
+        return
+    proc = subprocess.Popen(["swapoff", "/dev/roswap0"], start_new_session=True)
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as err:
+        raise E2EError(
+            f"swapoff /dev/roswap0 stuck for {timeout:.0f}s with {swap_used_kb()} KiB in use; "
+            "pages outside the test memcg were swapped onto a dead stack, reboot to recover"
+        ) from err
+
+
+def _cgroup_root() -> Path:
     root = Path("/sys/fs/cgroup")
     mounted = False
     try:
@@ -152,11 +225,7 @@ def setup_memcg() -> None:
     control = root / "cgroup.subtree_control"
     if "memory" not in control.read_text():
         control.write_text("+memory\n")
-    CGROUP.mkdir(parents=True, exist_ok=True)
-    (CGROUP / "memory.max").write_text("64M\n")
-    swap_max = CGROUP / "memory.swap.max"
-    if swap_max.exists():
-        swap_max.write_text("128M\n")
+    return root
 
 
 def swap_used_kb() -> int:
@@ -200,6 +269,51 @@ def _setup_link(netdev: str, peer: str, addr: str, rxe: str, gid: str) -> None:
         time.sleep(0.1)
     subprocess.run(["rdma", "link", "show"], check=False)
     raise E2EError(f"{rxe} has no GID for {addr}")
+
+
+def setup_siw() -> None:
+    """Soft-iWARP on the same veth the RoCE helper uses. Proves the verbs path is not RoCE."""
+    for mod in ("siw", "rdma_siw", "rdma_ucm", "ib_uverbs", "veth"):
+        subprocess.run(["modprobe", "-q", mod], check=False)
+    if not Path("/sys/module/siw").exists() and not Path("/sys/module/rdma_siw").exists():
+        raise E2EError("siw is not available (modprobe siw failed)")
+    run(["ip", "link", "set", "lo", "up"])
+    if not Path("/sys/class/net/roswap0").exists():
+        run(["ip", "link", "add", "roswap0", "type", "veth", "peer", "name", "roswap1"])
+    run(["ip", "link", "set", "roswap0", "up"])
+    run(["ip", "link", "set", "roswap1", "up"])
+    run(["ip", "addr", "replace", "192.168.88.1/24", "dev", "roswap0"])
+    if not Path("/sys/class/infiniband/siw0").exists():
+        proc = subprocess.run(
+            ["rdma", "link", "add", "siw0", "type", "siw", "netdev", "roswap0"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise E2EError(proc.stderr.strip() or "rdma link add siw0 failed")
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if _port_has_gid("siw0"):
+            subprocess.run(["rdma", "link", "show"], check=False)
+            return
+        time.sleep(0.1)
+    subprocess.run(["rdma", "link", "show"], check=False)
+    raise E2EError("siw0 has no GID")
+
+
+def _port_has_gid(dev: str) -> bool:
+    port = Path(f"/sys/class/infiniband/{dev}/ports/1/gids")
+    if not port.is_dir():
+        return False
+    for path in port.iterdir():
+        try:
+            text = path.read_text(errors="replace").strip().lower()
+        except OSError:
+            continue
+        if text and set(text) - set("0:") :
+            return True
+    return False
 
 
 def setup_rxe(count: int = 1) -> None:

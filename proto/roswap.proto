@@ -5,6 +5,10 @@ package roswap;
 
 service ProviderService {
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  rpc SetContribution(SetContributionRequest) returns (SetContributionResponse);
+  rpc ReleaseChunks(ReleaseChunksRequest) returns (ReleaseChunksResponse);
+  rpc Wipe(WipeRequest) returns (WipeResponse);
+  rpc GetLinkStats(GetLinkStatsRequest) returns (GetLinkStatsResponse);
 }
 
 service ClusterService {
@@ -12,6 +16,10 @@ service ClusterService {
   rpc ReportChunks(ReportChunksRequest) returns (ReportChunksResponse);
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc GetCluster(GetClusterRequest) returns (GetClusterResponse);
+  rpc Condemn(CondemnRequest) returns (CondemnResponse);
+  rpc Drain(DrainRequest) returns (DrainResponse);
+  rpc Grow(GrowRequest) returns (GrowResponse);
+  rpc Checkpoint(CheckpointRequest) returns (CheckpointResponse);
 }
 
 message GetInfoRequest {}
@@ -74,4 +82,57 @@ message NodeView {
 
 message GetClusterResponse {
   repeated NodeView nodes = 1;
+}
+
+message SetContributionRequest {
+  uint32 num_chunks = 1;
+}
+
+message SetContributionResponse {
+  uint32 num_chunks = 1;
+}
+
+message ReleaseChunksRequest {
+  repeated uint32 gids = 1;
+}
+
+message ReleaseChunksResponse {}
+
+message WipeRequest {}
+
+message WipeResponse {}
+
+message GetLinkStatsRequest {}
+
+message GetLinkStatsResponse {
+  uint32 connections = 1;
+  uint32 chunks = 2;
+  string transport = 3;
+}
+
+message CondemnRequest {
+  uint32 node_id = 1;
+}
+
+message CondemnResponse {}
+
+message DrainRequest {
+  uint32 node_id = 1;
+  bool force = 2;
+}
+
+message DrainResponse {}
+
+message GrowRequest {
+  uint32 capacity_mb = 1;
+}
+
+message GrowResponse {
+  uint32 capacity_mb = 1;
+}
+
+message CheckpointRequest {}
+
+message CheckpointResponse {
+  uint64 map_epoch = 1;
 }

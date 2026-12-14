@@ -1,6 +1,6 @@
 ifneq ($(KERNELRELEASE),)
 obj-m := roswap.o
-roswap-y := core.o map.o genl.o
+roswap-y := core.o map.o genl.o tcp.o
 
 OFA_KERNEL := /usr/src/ofa_kernel/default
 ifneq ($(wildcard $(OFA_KERNEL)/include/rdma/rdma_cm.h),)

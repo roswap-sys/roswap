@@ -439,6 +439,133 @@ static void test_limits_and_placement(void)
 	expect(rs_map_chunk_gen(0) == 1, "gen skips zero");
 }
 
+static void test_ranges(void)
+{
+	const u64 base0 = 0x500000000ULL, base1 = 0x600000000ULL;
+	struct rs_copies a, rd;
+	struct rs_map_stats st;
+	u8 valid[RS_MAX_SEGS];
+	u32 zero;
+
+	reset_map(4);
+	expect(rs_map_node_add(1) == 0, "node");
+	expect(rs_map_chunk_add(1, 0, 1, base0, 3, 4) == 0, "four extents");
+	expect(rs_map_prepare_write_range(0, 17 * 4096, &a) == -EINVAL,
+	       "a range is at most 16 pages");
+	expect(rs_map_prepare_write_range((1ull << 20) - 4096, 8192, &a) == -EINVAL,
+	       "a range does not cross an extent");
+	expect(rs_map_lookup_read_range(0, 16 * 4096, &rd, &zero, valid) == RS_MAP_ZERO,
+	       "an unwritten range reads as zero");
+
+	expect(rs_map_lookup_read(2 * 4096, 4096, &rd) == RS_MAP_ZERO, "page 2 unwritten");
+	expect(rs_map_prepare_write(2 * 4096, 4096, &a) == 0, "lock page 2");
+	rs_map_stats(&st);
+	expect(rs_map_prepare_write_range(0, 4 * 4096, &a) == -EBUSY,
+	       "a busy page fails the range");
+	{
+		struct rs_map_stats after;
+
+		rs_map_stats(&after);
+		expect(after.used_slots == st.used_slots && after.free_extents == st.free_extents,
+		       "a failed range rolls back the pages it locked");
+	}
+	expect(rs_map_lookup_read(0, 4096, &rd) == RS_MAP_ZERO, "page 0 is still unwritten");
+	commit(2 * 4096, &a);
+
+	expect(rs_map_prepare_write_range((1ull << 20) - 8192, 8192, &a) == 0,
+	       "a range may end at the extent end");
+	expect(a.r[0].addr + 8192 ==
+	       base0 + ((u64)(a.r[0].addr - base0) / (1u << 20) + 1) * (1u << 20),
+	       "the range sits at the end of its remote extent");
+	rs_map_finish_write_range((1ull << 20) - 8192, 8192, a.mask);
+	expect(rs_map_lookup_read_range((1ull << 20) - 16384, 16384, &rd, &zero, valid) == 0,
+	       "read across written and unwritten pages");
+	expect(zero == 0x3 && valid[2] == RS_S_C0 && valid[3] == RS_S_C0,
+	       "zero pages are marked and written pages carry their copy");
+	expect(rd.r[0].addr + 8192 == a.r[0].addr, "the range starts at its first page");
+	expect(rs_map_prepare_write((1ull << 20) - 4096, 4096, &a) == -EBUSY,
+	       "read locks the written pages");
+	expect(rs_map_prepare_write((1ull << 20) - 16384, 4096, &a) == 0,
+	       "zero pages are not locked");
+	commit((1ull << 20) - 16384, &a);
+	rs_map_finish_range((1ull << 20) - 16384, 16384, zero);
+	expect(rs_map_prepare_write((1ull << 20) - 4096, 4096, &a) == 0,
+	       "finish unlocks the range");
+	commit((1ull << 20) - 4096, &a);
+
+	reset_map(4);
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0, "two nodes");
+	expect(rs_map_chunk_add(1, 0, 1, base0, 11, 2) == 0, "node 1 chunk");
+	expect(rs_map_chunk_add(2, 1, 1, base1, 22, 2) == 0, "node 2 chunk");
+	expect(rs_map_prepare_write_range(0, 2 * 4096, &a) == 0, "write a pair");
+	expect(a.mask == 0x3, "both copies bound for the range");
+	rs_map_finish_write(0, 0x1);
+	rs_map_finish_write(4096, 0x2);
+	expect(rs_map_lookup_read_range(0, 2 * 4096, &rd, &zero, valid) == 0,
+	       "read pages short on different copies");
+	expect(zero == 0 && valid[0] == RS_S_C0 && valid[1] == RS_S_C1 && rd.mask == 0x3,
+	       "no copy holds the whole range");
+	rs_map_finish_range(0, 2 * 4096, zero);
+	expect(rs_map_node_kill(a.r[1].node_id, &zero) == 0, "copy 1's node dies");
+	expect(rs_map_lookup_read_range(0, 2 * 4096, &rd, &zero, valid) == -EIO,
+	       "a lost page fails the range");
+	expect(rs_map_lookup_read(0, 4096, &rd) == 0, "the range left page 0 unlocked");
+	rs_map_finish(0);
+}
+
+static void test_lost_rewrite(void)
+{
+	struct rs_copies a, rd;
+	struct rs_map_stats st;
+	u32 lost = 0;
+
+	reset_map(4);
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2 for lost rewrite");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0, "lost rewrite nodes");
+	expect(rs_map_chunk_add(1, 0, 1, 0x100000000ULL, 1, 2) == 0, "lost rewrite node 1");
+	expect(rs_map_chunk_add(2, 0, 1, 0x200000000ULL, 2, 2) == 0, "lost rewrite node 2");
+	expect(rs_map_prepare_write(0, 4096, &a) == 0, "write one copy");
+	rs_map_finish_write(0, 0x1);
+	expect(rs_map_node_kill(a.r[0].node_id, &lost) == 0 && lost == 1, "kill the only copy");
+	expect(rs_map_lookup_read(0, 4096, &rd) == -EIO, "lost page reads EIO");
+	expect(rs_map_prepare_write(0, 4096, &a) == 0, "rewrite the lost page");
+	expect(rs_map_lookup_read(0, 4096, &rd) == -EBUSY, "a rewrite in flight is busy");
+	rs_map_finish_write(0, a.mask);
+	rs_map_stats(&st);
+	expect(st.lost_slots == 0, "a rewrite clears the lost count");
+	expect(st.degraded_slots == 1, "the rewrite has one live copy");
+	expect(rs_map_lookup_read(0, 4096, &rd) == 0, "rewritten page reads");
+	rs_map_finish(0);
+	rs_map_exit();
+}
+
+static void test_capacity_stats(void)
+{
+	struct rs_copies remote;
+	struct rs_map_stats st;
+
+	reset_map(4);
+	expect(rs_map_node_add(1) == 0, "node");
+	expect(rs_map_chunk_add(1, 0, 1, 0x100000000ULL, 1, 2) == 0, "first chunk");
+	expect(rs_map_chunk_add(1, 1, 1, 0x200000000ULL, 2, 2) == 0, "spare chunk");
+	rs_map_stats(&st);
+	expect(st.remote_extents == 4 && st.bound_extents == 0,
+	       "four free remote extents");
+	expect(rs_map_prepare_write(0, 4096, &remote) == 0, "bind one");
+	commit(0, &remote);
+	rs_map_stats(&st);
+	expect(st.remote_extents == 4 && st.free_extents == 3,
+	       "reserved extents still count as free");
+	expect(st.bound_extents == 1, "one extent is bound");
+	expect(rs_map_chunk_retire(1, remote.r[0].rkey == 1 ? 1 : 0) == 0,
+	       "retire the spare chunk");
+	rs_map_stats(&st);
+	expect(st.remote_extents == 2, "a retired chunk is not capacity");
+	expect(st.bound_extents == 1, "the bound extent stays counted");
+	expect(st.free_extents == 1, "reserved locs of a retired chunk are not free");
+}
+
 static void test_replica2(void)
 {
 	struct rs_copies a, b, rd;
@@ -1050,6 +1177,48 @@ static void test_rebuild(void)
 	expect(rs_map_rebuild_next(&cursor, &job) == -ENOENT, "a lost page is not rebuilt");
 }
 
+static void test_persist_and_grow(void)
+{
+	struct rs_copies remote, again;
+	struct rs_map_rec rec;
+	struct rs_map_stats st;
+	u32 n = 0, next = 0;
+	u64 base = 0x100000000ull;
+
+	reset_map(2);
+	expect(rs_map_grow(2) == 0, "grow to the same size");
+	expect(rs_map_grow(1) == -EINVAL, "grow refuses to shrink");
+	expect(rs_map_grow(4) == 0, "grow an empty map");
+	expect(rs_map_node_add(1) == 0, "persist node");
+	expect(rs_map_chunk_add(1, 7, 1, base, 9, 4) == 0, "persist chunk");
+	expect(rs_map_prepare_write(3ull << 20, 4096, &remote) == 0, "write grown area");
+	rs_map_finish_write(3ull << 20, remote.mask);
+	expect(rs_map_grow(8) == -EBUSY, "grow refuses live pages");
+	expect(rs_map_export(0, &rec, 1, &n, &next) == 0 && n == 1, "export one extent");
+	expect(rec.index == 3 && rec.node0 == 1 && rec.local0 == 7, "export identity");
+	expect(rec.state[0] & RS_S_USED, "export keeps the page");
+	expect(rs_map_epoch() > 0, "writes dirty the map");
+	rs_map_exit();
+
+	reset_map(4);
+	expect(rs_map_import(&rec) == -EINVAL, "import waits for begin");
+	expect(rs_map_import_begin() == 0, "import begin");
+	expect(rs_map_import(&rec) == -ENOENT, "import waits for the chunk");
+	expect(rs_map_node_add(1) == 0, "restore node");
+	expect(rs_map_chunk_add(1, 7, 3, base + 4096, 99, 4) == 0, "chunk comes back");
+	expect(rs_map_import(&rec) == 0, "import the extent");
+	expect(rs_map_import(&rec) == 0, "import is idempotent");
+	expect(rs_map_prepare_write(0, 4096, &remote) == -EBUSY, "import blocks new writes");
+	rs_map_import_finish();
+	expect(rs_map_lookup_read(3ull << 20, 4096, &again) == 0, "read restored page");
+	expect(again.r[0].rkey == 99 && again.r[0].addr == base + 4096 + (3ull << 20),
+	       "restored page follows the new rkey");
+	rs_map_stats(&st);
+	expect(st.used_slots == 1, "used slot restored");
+	expect(rs_map_prepare_write(0, 4096, &remote) == 0, "a free extent still binds");
+	rs_map_finish_write(0, remote.mask);
+}
+
 int main(void)
 {
 	test_copy_word();
@@ -1069,6 +1238,10 @@ int main(void)
 	test_hb_step();
 	test_node_health();
 	test_rebuild();
+	test_capacity_stats();
+	test_lost_rewrite();
+	test_ranges();
+	test_persist_and_grow();
 	rs_map_exit();
 	if (failures) {
 		fprintf(stderr, "%d failures\n", failures);

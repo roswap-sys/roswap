@@ -22,6 +22,7 @@ typedef uint64_t u64;
 #define RS_EXT_IDX_BITS		10
 #define RS_MAX_EXT_PER_CHUNK	(1u << RS_EXT_IDX_BITS)
 #define RS_NR_COPIES		2
+#define RS_MAX_SEGS		16
 
 enum {
 	RS_PROT_SINGLE = 0,
@@ -87,6 +88,8 @@ struct rs_map_stats {
 	u32 nr_chunks;
 	u32 degraded_slots;
 	u32 lost_slots;
+	u32 remote_extents;
+	u32 bound_extents;
 };
 
 int rs_map_init(u32 capacity_mb);
@@ -109,6 +112,11 @@ int rs_map_set_protection(u32 mode);
 u32 rs_map_protection(void);
 int rs_map_prepare_write(u64 off, u32 len, struct rs_copies *out);
 int rs_map_lookup_read(u64 off, u32 len, struct rs_copies *out);
+int rs_map_prepare_write_range(u64 off, u32 len, struct rs_copies *out);
+int rs_map_lookup_read_range(u64 off, u32 len, struct rs_copies *out,
+			     u32 *zero_bm, u8 *valid);
+void rs_map_finish_range(u64 off, u32 len, u32 zero_bm);
+void rs_map_finish_write_range(u64 off, u32 len, u8 ok_mask);
 int rs_map_discard(u64 off, u32 len);
 void rs_map_finish(u64 off);
 void rs_map_finish_write(u64 off, u8 ok_mask);
@@ -135,6 +143,26 @@ enum {
 int rs_read_arrive(u32 word, u32 which, bool success, u32 *out);
 u32 rs_map_chunk_gen(u32 gid);
 int rs_map_chunk_node(u32 gid, u16 *node_id);
+#define RS_MAP_NODE_NONE	0xffffu
+#define RS_MAP_REC_PAGES	256
+
+struct rs_map_rec {
+	u32 index;
+	u16 node0;
+	u16 node1;
+	u32 local0;
+	u32 local1;
+	u16 ext0;
+	u16 ext1;
+	u8 state[RS_MAP_REC_PAGES];
+};
+
+u64 rs_map_epoch(void);
+int rs_map_export(u32 cursor, struct rs_map_rec *out, u32 cap, u32 *n, u32 *next);
+int rs_map_import_begin(void);
+int rs_map_import(const struct rs_map_rec *rec);
+void rs_map_import_finish(void);
+int rs_map_grow(u32 capacity_mb);
 void rs_map_stats(struct rs_map_stats *out);
 
 #ifdef RS_MAP_TEST

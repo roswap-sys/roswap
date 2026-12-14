@@ -62,6 +62,9 @@ fn init_roswapd_runtime(cfg: &Config) {
                 cfg.provider.grpc_addr,
                 Arc::clone(&stop),
                 Arc::clone(&grpc_failed),
+                runtime.api(),
+                cfg.provider.tls(),
+                cfg.provider.token.clone(),
             );
             let registration = controller.map(|addr| {
                 register::spawn(
@@ -69,12 +72,14 @@ fn init_roswapd_runtime(cfg: &Config) {
                     cfg.provider.node_id,
                     cfg.provider.node_epoch,
                     cfg.provider.listen_addr.to_string(),
-                    runtime.exported_chunks(),
+                    runtime.exports(),
                     roswap::genl::NodeHb {
                         raddr: runtime.heartbeat.addr(),
                         rkey: runtime.heartbeat.rkey(),
                         boot_id: runtime.heartbeat.boot_id_lo(),
                     },
+                    cfg.provider.token.clone(),
+                    cfg.provider.tls(),
                     Arc::clone(&stop),
                 )
             });
@@ -146,6 +151,9 @@ fn spawn_provider_rpc(
     addr: std::net::SocketAddr,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
+    api: roswap::provider::ProviderApi,
+    tls: roswap::auth::TlsFiles,
+    token: String,
 ) -> JoinHandle<()> {
     info!("grpc service listening on {addr}");
     std::thread::spawn(move || {
@@ -156,8 +164,14 @@ fn spawn_provider_rpc(
                 .enable_time()
                 .build()
                 .map_err(|e| e.to_string())?;
-            rt.block_on(serve_provider(addr, stop_thread))
-                .map_err(|e| e.to_string())
+            rt.block_on(serve_provider(
+                addr,
+                stop_thread,
+                roswap::rpc::Front { api: Some(api) },
+                &tls,
+                &token,
+            ))
+            .map_err(|e| e.to_string())
         }));
         if !matches!(run, Ok(Ok(()))) {
             error!("grpc thread failed");
@@ -187,7 +201,14 @@ mod tests {
         let addr = held.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
-        let handle = spawn_provider_rpc(addr, Arc::clone(&stop), Arc::clone(&failed));
+        let handle = spawn_provider_rpc(
+            addr,
+            Arc::clone(&stop),
+            Arc::clone(&failed),
+            roswap::provider::ProviderApi::disconnected(),
+            roswap::auth::TlsFiles::default(),
+            String::new(),
+        );
         for _ in 0..50 {
             if failed.load(Ordering::Relaxed) {
                 break;

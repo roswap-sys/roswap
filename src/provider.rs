@@ -8,16 +8,25 @@ use crate::rdma::{
 use crate::sys;
 use log::{debug, info, warn};
 use serde::{Deserialize, Deserializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Rdma,
+    Tcp,
+}
 
 fn empty_string_as_none<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -42,6 +51,33 @@ pub struct ProviderConfig {
     pub node_id: u16,
     #[serde(default)]
     pub controller_addr: String,
+    #[serde(default)]
+    pub transport: Transport,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_ca: Option<PathBuf>,
+    #[serde(default = "default_tls_name")]
+    pub tls_name: String,
+}
+
+fn default_tls_name() -> String {
+    "roswap".to_string()
+}
+
+impl ProviderConfig {
+    pub fn tls(&self) -> crate::auth::TlsFiles {
+        crate::auth::TlsFiles {
+            cert: self.tls_cert.clone(),
+            key: self.tls_key.clone(),
+            ca: self.tls_ca.clone(),
+            name: self.tls_name.clone(),
+        }
+    }
 }
 
 fn default_node_id() -> u16 {
@@ -60,6 +96,12 @@ impl Default for ProviderConfig {
             node_epoch: 1,
             node_id: default_node_id(),
             controller_addr: String::new(),
+            transport: Transport::Rdma,
+            token: String::new(),
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            tls_name: default_tls_name(),
         }
     }
 }
@@ -87,15 +129,84 @@ pub struct ChunkExport {
     pub size_mb: u32,
 }
 
+pub struct LinkStats {
+    pub connections: u32,
+    pub chunks: u32,
+    pub transport: String,
+}
+
+enum ProviderCmd {
+    Grow {
+        total: usize,
+        reply: Sender<io::Result<usize>>,
+    },
+    Release {
+        gids: Vec<u32>,
+        reply: Sender<io::Result<()>>,
+    },
+    Wipe {
+        reply: Sender<io::Result<()>>,
+    },
+    Stats {
+        reply: Sender<LinkStats>,
+    },
+}
+
+#[derive(Clone)]
+pub struct ProviderApi {
+    tx: Sender<ProviderCmd>,
+}
+
+impl ProviderApi {
+    pub fn disconnected() -> Self {
+        let (tx, _rx) = mpsc::channel();
+        Self { tx }
+    }
+
+    pub fn grow(&self, total: usize) -> io::Result<usize> {
+        self.call(|reply| ProviderCmd::Grow { total, reply })
+    }
+
+    pub fn release(&self, gids: Vec<u32>) -> io::Result<()> {
+        self.call(|reply| ProviderCmd::Release { gids, reply })
+    }
+
+    pub fn wipe(&self) -> io::Result<()> {
+        self.call(|reply| ProviderCmd::Wipe { reply })
+    }
+
+    pub fn stats(&self) -> io::Result<LinkStats> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(ProviderCmd::Stats { reply })
+            .map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())
+    }
+
+    fn call<T>(&self, make: impl FnOnce(Sender<io::Result<T>>) -> ProviderCmd) -> io::Result<T> {
+        let (reply, rx) = mpsc::channel();
+        self.tx.send(make(reply)).map_err(|_| stopped())?;
+        rx.recv().map_err(|_| stopped())?
+    }
+}
+
+fn stopped() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "provider stopped")
+}
+
 pub struct ProviderRuntime {
-    pub config: ProviderConfig,
-    pub rdma: RdmaDeviceContext,
+    tcp: Option<crate::tcp::TcpServer>,
+    channel: Option<NonNull<sys::rdma_event_channel>>,
+    listen_id: Option<NonNull<sys::rdma_cm_id>>,
+    conns: HashMap<usize, PassiveConnection>,
+    rdma: Option<RdmaDeviceContext>,
     pub heartbeat: Arc<HeartbeatPage>,
     pub chunks: Vec<Chunk>,
-    channel: NonNull<sys::rdma_event_channel>,
-    listen_id: NonNull<sys::rdma_cm_id>,
-    conns: HashMap<usize, PassiveConnection>,
+    pub config: ProviderConfig,
     max_qp: i32,
+    cmds: Receiver<ProviderCmd>,
+    api: ProviderApi,
+    exports: Arc<Mutex<Vec<ChunkExport>>>,
 }
 
 const PASSIVE_LISTEN_BACKLOG: i32 = 1024;
@@ -105,6 +216,86 @@ unsafe impl Send for ProviderRuntime {}
 
 impl ProviderRuntime {
     pub fn init(config: &ProviderConfig) -> io::Result<Self> {
+        let runtime = match config.transport {
+            Transport::Rdma => Self::init_rdma(config)?,
+            Transport::Tcp => Self::init_tcp(config)?,
+        };
+        runtime.refresh_exports();
+        Ok(runtime)
+    }
+
+    pub fn api(&self) -> ProviderApi {
+        self.api.clone()
+    }
+
+    pub fn exports(&self) -> Arc<Mutex<Vec<ChunkExport>>> {
+        Arc::clone(&self.exports)
+    }
+
+    fn init_tcp(config: &ProviderConfig) -> io::Result<Self> {
+        unsafe {
+            let _ = sys::mlockall(sys::MCL_CURRENT | sys::MCL_FUTURE);
+        }
+        let boot_id_lo = read_boot_id_lo();
+        let chunk_bytes = config
+            .chunk_size_mb
+            .checked_mul(1 << 20)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "chunk size overflow"))?;
+        let mut used = HashSet::new();
+        let hb_key = fresh_rkey(&mut used)?;
+        let heartbeat = Arc::new(HeartbeatPage::new_local(
+            config.node_epoch,
+            boot_id_lo,
+            hb_key,
+        )?);
+        let mut chunks = Vec::with_capacity(config.num_chunks);
+        for gid in 0..(config.num_chunks as u32) {
+            let rkey = fresh_rkey(&mut used)?;
+            chunks.push(Chunk::create_plain(
+                &config.mem_dir,
+                gid,
+                config.node_epoch,
+                chunk_bytes,
+                rkey,
+            )?);
+        }
+        let mut regions = Vec::with_capacity(chunks.len() + 1);
+        regions.push(crate::tcp::Region {
+            base: heartbeat.addr(),
+            len: crate::chunk::PAGE_SIZE as u64,
+            rkey: heartbeat.rkey(),
+            ptr: heartbeat.as_ptr(),
+        });
+        for chunk in &chunks {
+            regions.push(crate::tcp::Region {
+                base: chunk.addr(),
+                len: chunk.len() as u64,
+                rkey: chunk.rkey(),
+                ptr: chunk.as_ptr(),
+            });
+        }
+        let tcp = crate::tcp::TcpServer::bind(
+            std::net::SocketAddr::from(config.listen_addr),
+            crate::tcp::TcpMemory::new(regions, config.node_epoch, chunk_bytes),
+        )?;
+        let (cmds, api, exports) = control_bundle();
+        Ok(Self {
+            tcp: Some(tcp),
+            channel: None,
+            listen_id: None,
+            conns: HashMap::new(),
+            rdma: None,
+            heartbeat,
+            chunks,
+            config: config.clone(),
+            max_qp: 0,
+            cmds,
+            api,
+            exports,
+        })
+    }
+
+    fn init_rdma(config: &ProviderConfig) -> io::Result<Self> {
         unsafe {
             let _ = sys::mlockall(sys::MCL_CURRENT | sys::MCL_FUTURE);
         }
@@ -207,23 +398,143 @@ impl ProviderRuntime {
         };
         let mut config = config.clone();
         config.listen_addr = listen_addr;
+        let (cmds, api, exports) = control_bundle();
         Ok(Self {
-            config,
-            rdma,
+            tcp: None,
+            channel: Some(channel),
+            listen_id: Some(listen_id),
+            conns: HashMap::new(),
+            rdma: Some(rdma),
             heartbeat,
             chunks,
-            channel,
-            listen_id,
-            conns: HashMap::new(),
+            config,
             max_qp,
+            cmds,
+            api,
+            exports,
         })
     }
 
+    fn refresh_exports(&self) {
+        let mut slot = self.exports.lock().unwrap_or_else(|err| err.into_inner());
+        *slot = self.exported_chunks();
+    }
+
+    fn poll_commands(&mut self) {
+        while let Ok(cmd) = self.cmds.try_recv() {
+            match cmd {
+                ProviderCmd::Grow { total, reply } => {
+                    let _ = reply.send(self.grow_to(total));
+                }
+                ProviderCmd::Release { gids, reply } => {
+                    let _ = reply.send(self.release_gids(&gids));
+                }
+                ProviderCmd::Wipe { reply } => {
+                    let gids: Vec<u32> = self.chunks.iter().map(|chunk| chunk.gid).collect();
+                    let _ = reply.send(self.release_gids(&gids));
+                }
+                ProviderCmd::Stats { reply } => {
+                    let _ = reply.send(LinkStats {
+                        connections: self
+                            .tcp
+                            .as_ref()
+                            .map(|tcp| tcp.connections() as u32)
+                            .unwrap_or(self.conns.len() as u32),
+                        chunks: self.chunks.len() as u32,
+                        transport: match self.config.transport {
+                            Transport::Rdma => "rdma".to_string(),
+                            Transport::Tcp => "tcp".to_string(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    fn grow_to(&mut self, total: usize) -> io::Result<usize> {
+        if total < self.chunks.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "contribution shrinks through release",
+            ));
+        }
+        let chunk_bytes = self
+            .config
+            .chunk_size_mb
+            .checked_mul(1 << 20)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "chunk size overflow"))?;
+        let start = self.chunks.len() as u32;
+        for gid in start..(total as u32) {
+            if self.tcp.is_some() {
+                let mut used = HashSet::new();
+                for chunk in &self.chunks {
+                    used.insert(chunk.rkey());
+                }
+                used.insert(self.heartbeat.rkey());
+                let rkey = fresh_rkey(&mut used)?;
+                let chunk = Chunk::create_plain(
+                    &self.config.mem_dir,
+                    gid,
+                    self.config.node_epoch,
+                    chunk_bytes,
+                    rkey,
+                )?;
+                if let Some(tcp) = &self.tcp {
+                    tcp.memory().push(crate::tcp::Region {
+                        base: chunk.addr(),
+                        len: chunk.len() as u64,
+                        rkey: chunk.rkey(),
+                        ptr: chunk.as_ptr(),
+                    });
+                }
+                self.chunks.push(chunk);
+            } else {
+                let pd = self
+                    .rdma
+                    .as_ref()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "rdma"))?
+                    .pd();
+                let chunk = Chunk::create(
+                    pd,
+                    &self.config.mem_dir,
+                    gid,
+                    self.config.node_epoch,
+                    chunk_bytes,
+                )?;
+                self.chunks.push(chunk);
+            }
+        }
+        self.config.num_chunks = self.chunks.len();
+        self.refresh_exports();
+        Ok(self.chunks.len())
+    }
+
+    fn release_gids(&mut self, gids: &[u32]) -> io::Result<()> {
+        let mut kept = Vec::new();
+        for chunk in self.chunks.drain(..) {
+            if gids.contains(&chunk.gid) {
+                chunk.release_and_unlink()?;
+            } else {
+                kept.push(chunk);
+            }
+        }
+        self.chunks = kept;
+        self.config.num_chunks = self.chunks.len();
+        self.refresh_exports();
+        Ok(())
+    }
+
     pub fn log_summary(&self) {
-        info!(
-            "provider initialized device={} listen={} epoch={}",
-            self.rdma.dev_name, self.config.listen_addr, self.config.node_epoch
-        );
+        match &self.rdma {
+            Some(rdma) => info!(
+                "provider initialized device={} listen={} epoch={}",
+                rdma.dev_name, self.config.listen_addr, self.config.node_epoch
+            ),
+            None => info!(
+                "provider initialized transport=tcp listen={} epoch={}",
+                self.config.listen_addr, self.config.node_epoch
+            ),
+        }
         info!(
             "heartbeat registered raddr=0x{:016x} rkey=0x{:08x} lkey=0x{:08x}",
             self.heartbeat.addr(),
@@ -261,7 +572,13 @@ impl ProviderRuntime {
     }
 
     pub fn poll_and_handle_once(&mut self, timeout_ms: i32) -> io::Result<bool> {
-        let fd = unsafe { (*self.channel.as_ptr()).fd };
+        let channel = self.channel.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                "provider has no rdma event channel",
+            )
+        })?;
+        let fd = unsafe { (*channel.as_ptr()).fd };
         let mut pfd = sys::pollfd {
             fd,
             events: sys::POLLIN,
@@ -280,7 +597,7 @@ impl ProviderRuntime {
         }
 
         let mut raw_ev: *mut sys::rdma_cm_event = std::ptr::null_mut();
-        let rc = unsafe { sys::rdma_get_cm_event(self.channel.as_ptr(), &mut raw_ev) };
+        let rc = unsafe { sys::rdma_get_cm_event(channel.as_ptr(), &mut raw_ev) };
         if rc != 0 || raw_ev.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -341,6 +658,12 @@ impl ProviderRuntime {
         client_id: NonNull<sys::rdma_cm_id>,
         pdata: Option<ConnPrivateData>,
     ) -> Result<(), String> {
+        let (pd, cq, dev_name, same_device) = {
+            let rdma = self.rdma.as_ref().ok_or("rdma device is not open")?;
+            let same_device =
+                unsafe { (*client_id.as_ptr()).verbs } == unsafe { (*rdma.pd().as_ptr()).context };
+            (rdma.pd(), rdma.shared_cq(), rdma.dev_name.clone(), same_device)
+        };
         let screened = screen_private(
             pdata.as_ref(),
             self.config.node_epoch,
@@ -360,8 +683,8 @@ impl ProviderRuntime {
             self.conns.len(),
             self.max_qp,
             replaced.is_some(),
-            unsafe { (*client_id.as_ptr()).verbs } == unsafe { (*self.rdma.pd().as_ptr()).context },
-            &self.rdma.dev_name,
+            same_device,
+            &dev_name,
         )?;
         if let Some(key) = replaced {
             self.drop_connection(key);
@@ -372,8 +695,8 @@ impl ProviderRuntime {
 
         let mut qp_attr = sys::ibv_qp_init_attr {
             qp_context: std::ptr::null_mut(),
-            send_cq: self.rdma.shared_cq().as_ptr(),
-            recv_cq: self.rdma.shared_cq().as_ptr(),
+            send_cq: cq.as_ptr(),
+            recv_cq: cq.as_ptr(),
             srq: std::ptr::null_mut(),
             cap: sys::ibv_qp_cap {
                 max_send_wr: PASSIVE_WR_DEPTH,
@@ -387,7 +710,7 @@ impl ProviderRuntime {
         };
 
         let rc = unsafe {
-            sys::rdma_create_qp(client_id.as_ptr(), self.rdma.pd().as_ptr(), &mut qp_attr)
+            sys::rdma_create_qp(client_id.as_ptr(), pd.as_ptr(), &mut qp_attr)
         };
         if rc != 0 {
             return Err(format!(
@@ -439,7 +762,17 @@ impl ProviderRuntime {
             }
         });
 
+        if self.tcp.is_some() {
+            while !stop.load(Ordering::Relaxed) {
+                self.poll_commands();
+                thread::sleep(Duration::from_millis(50));
+            }
+            let _ = hb_handle.join();
+            return Ok(());
+        }
+
         while !stop.load(Ordering::Relaxed) {
+            self.poll_commands();
             self.poll_and_handle_once(50)?;
         }
 
@@ -450,12 +783,49 @@ impl ProviderRuntime {
 
 impl Drop for ProviderRuntime {
     fn drop(&mut self) {
+        self.tcp.take();
         self.conns.clear();
-        unsafe {
-            let _ = sys::rdma_destroy_id(self.listen_id.as_ptr());
-            sys::rdma_destroy_event_channel(self.channel.as_ptr());
+        if let Some(id) = self.listen_id.take() {
+            unsafe {
+                let _ = sys::rdma_destroy_id(id.as_ptr());
+            }
+        }
+        if let Some(channel) = self.channel.take() {
+            unsafe {
+                sys::rdma_destroy_event_channel(channel.as_ptr());
+            }
         }
     }
+}
+
+fn control_bundle() -> (
+    Receiver<ProviderCmd>,
+    ProviderApi,
+    Arc<Mutex<Vec<ChunkExport>>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    (
+        rx,
+        ProviderApi { tx },
+        Arc::new(Mutex::new(Vec::new())),
+    )
+}
+
+fn fresh_rkey(used: &mut HashSet<u32>) -> io::Result<u32> {
+    use std::io::Read;
+    for _ in 0..16 {
+        let mut bytes = [0u8; 4];
+        let mut file = fs::File::open("/dev/urandom")?;
+        file.read_exact(&mut bytes)?;
+        let key = u32::from_ne_bytes(bytes);
+        if key != 0 && used.insert(key) {
+            return Ok(key);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Other,
+        "could not allocate a tcp rkey",
+    ))
 }
 
 #[derive(Debug)]
@@ -767,6 +1137,12 @@ mod tests {
             node_epoch: 3,
             node_id: 1,
             controller_addr: String::new(),
+            transport: Transport::Rdma,
+            token: String::new(),
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            tls_name: default_tls_name(),
         };
 
         let mut provider = ProviderRuntime::init(&cfg).expect("init provider");

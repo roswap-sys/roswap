@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
+use crate::auth::TlsFiles;
+use crate::fork_reclaim::ForkReclaimConfig;
 use crate::provider::ProviderConfig;
 use serde::Deserialize;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -39,6 +41,35 @@ pub struct ControllerConfig {
     pub listen_addr: SocketAddr,
     #[serde(default = "default_dead_after_s")]
     pub dead_after_s: u64,
+    #[serde(default)]
+    pub fork_reclaim: Option<ForkReclaimConfig>,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub map_path: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default)]
+    pub tls_ca: Option<PathBuf>,
+    #[serde(default = "default_tls_name")]
+    pub tls_name: String,
+}
+
+fn default_tls_name() -> String {
+    "roswap".to_string()
+}
+
+impl ControllerConfig {
+    pub fn tls(&self) -> TlsFiles {
+        TlsFiles {
+            cert: self.tls_cert.clone(),
+            key: self.tls_key.clone(),
+            ca: self.tls_ca.clone(),
+            name: self.tls_name.clone(),
+        }
+    }
 }
 
 fn default_dead_after_s() -> u64 {
@@ -50,6 +81,13 @@ impl Default for ControllerConfig {
         Self {
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 12221)),
             dead_after_s: default_dead_after_s(),
+            fork_reclaim: None,
+            token: String::new(),
+            map_path: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_ca: None,
+            tls_name: default_tls_name(),
         }
     }
 }
@@ -110,6 +148,20 @@ mod tests {
     fn missing_provider_fields_use_defaults() {
         let cfg: Config = toml::from_str("role = \"provider\"\n").unwrap();
         assert_eq!(cfg.provider, ProviderConfig::default());
+    }
+
+    #[test]
+    fn example_configs_parse() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let controller = Config::load(root.join("dist/controller.toml.example")).unwrap();
+        let provider = Config::load(root.join("dist/provider.toml.example")).unwrap();
+        assert_eq!(controller.role, Role::Controller);
+        assert_eq!(
+            controller.controller.map_path,
+            Some(PathBuf::from("/var/lib/roswap/map.bin"))
+        );
+        assert_eq!(provider.role, Role::Provider);
+        assert_eq!(provider.provider.num_chunks, 1);
     }
 
     #[test]

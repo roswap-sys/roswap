@@ -64,13 +64,13 @@ static void *flip_thread(void *arg)
 	return NULL;
 }
 
-static void check_dead_invariant(u16 dead)
+static void check_dead_invariant(u16 dead, u32 slots)
 {
 	struct rs_map_stats st;
 	u32 lost = 0, degraded = 0, slot;
 
 	rs_map_stats(&st);
-	for (slot = 0; slot < 64; slot++) {
+	for (slot = 0; slot < slots; slot++) {
 		struct rs_copies remote;
 		u64 off = (u64)slot << 12;
 		int ret = rs_map_lookup_read(off, 4096, &remote);
@@ -121,7 +121,7 @@ static void test_kill_versus_commit(void)
 	for (i = 0; i < 2; i++)
 		expect(pthread_join(io[i], NULL) == 0, "join io");
 	alarm(0);
-	check_dead_invariant(2);
+	check_dead_invariant(2, 64);
 	if (rs_map_prepare_write(200ull << 12, 4096, &remote) == 0) {
 		u32 c;
 
@@ -131,6 +131,96 @@ static void test_kill_versus_commit(void)
 		}
 		rs_map_finish_write(200ull << 12, remote.mask);
 	}
+	rs_map_exit();
+}
+
+static int range_stop;
+
+static void *range_writer(void *arg)
+{
+	struct io_job *job = arg;
+	u32 i;
+
+	rs_map_test_set_cpu(job->cpu);
+	for (i = 0; i < job->n; i++) {
+		static const u8 ok[] = { 0x3, 0x1, 0x2 };
+		struct rs_copies remote;
+		u64 off = ((u64)job->base + (i % 4) * RS_MAX_SEGS) << 12;
+		int ret = rs_map_prepare_write_range(off, RS_MAX_SEGS << 12, &remote);
+
+		if (ret == -EBUSY)
+			continue;
+		if (ret) {
+			job->fail++;
+			continue;
+		}
+		rs_map_finish_write_range(off, RS_MAX_SEGS << 12,
+					  (ok[i % 3] & remote.mask) ?: remote.mask);
+	}
+	return NULL;
+}
+
+static void *range_reader(void *arg)
+{
+	struct io_job *job = arg;
+
+	rs_map_test_set_cpu(job->cpu);
+	while (!__atomic_load_n(&range_stop, __ATOMIC_ACQUIRE)) {
+		u32 r;
+
+		for (r = 0; r < 8; r++) {
+			struct rs_copies remote;
+			u8 valid[RS_MAX_SEGS] = {};
+			u32 zero = 0, p;
+			u64 off = (u64)r * RS_MAX_SEGS << 12;
+			int ret = rs_map_lookup_read_range(off, RS_MAX_SEGS << 12, &remote,
+							   &zero, valid);
+
+			if (ret)
+				continue;
+			for (p = 0; p < RS_MAX_SEGS; p++) {
+				if (zero & (1u << p))
+					continue;
+				if (!(valid[p] & remote.mask))
+					job->fail++;
+			}
+			rs_map_finish_range(off, RS_MAX_SEGS << 12, zero);
+		}
+	}
+	return NULL;
+}
+
+/* Range commits with one-sided copies race a kill and range lookups. */
+static void test_range_kill(void)
+{
+	struct io_job jobs[3] = {
+		{ .base = 0, .n = 400, .cpu = 0 },
+		{ .base = 4 * RS_MAX_SEGS, .n = 400, .cpu = 1 },
+		{ .cpu = 0 },
+	};
+	pthread_t io[3];
+	int i;
+
+	expect(rs_map_init(1) == 0, "init");
+	expect(rs_map_set_protection(RS_PROT_REPLICA2) == 0, "replica2");
+	expect(rs_map_node_add(1) == 0 && rs_map_node_add(2) == 0, "nodes");
+	expect(rs_map_chunk_add(1, 0, 1, 0x100000000ULL, 1, 8) == 0, "node 1");
+	expect(rs_map_chunk_add(2, 0, 1, 0x200000000ULL, 2, 8) == 0, "node 2");
+	range_stop = 0;
+	alarm(30);
+	expect(pthread_create(&io[2], NULL, range_reader, &jobs[2]) == 0, "reader");
+	for (i = 0; i < 2; i++)
+		expect(pthread_create(&io[i], NULL, range_writer, &jobs[i]) == 0, "writer");
+	usleep(500);
+	expect(rs_map_node_kill(2, NULL) == 0, "kill during range commit");
+	for (i = 0; i < 2; i++)
+		expect(pthread_join(io[i], NULL) == 0, "join writer");
+	__atomic_store_n(&range_stop, 1, __ATOMIC_RELEASE);
+	expect(pthread_join(io[2], NULL) == 0, "join reader");
+	alarm(0);
+	expect(!jobs[0].fail && !jobs[1].fail, "range writes placed");
+	expect(!jobs[2].fail, "range lookups name a valid copy for every page");
+	check_dead_invariant(2, 8 * RS_MAX_SEGS);
 	rs_map_exit();
 }
 
@@ -171,7 +261,7 @@ static void test_update_versus_kill(void)
 	expect(pthread_join(update, NULL) == 0, "join update");
 	alarm(0);
 	expect(rs_map_node_state(2) == RS_NODE_DEAD, "update ended dead");
-	check_dead_invariant(2);
+	check_dead_invariant(2, 64);
 	rs_map_exit();
 }
 
@@ -193,7 +283,7 @@ static void test_flip_versus_place(void)
 	expect(pthread_join(flip, NULL) == 0, "join flip");
 	alarm(0);
 	expect(rs_map_node_state(2) == RS_NODE_DEAD, "flip ended dead");
-	check_dead_invariant(2);
+	check_dead_invariant(2, 64);
 	if (rs_map_prepare_write(100ull << 12, 4096, &remote) == 0) {
 		u32 c;
 
@@ -282,7 +372,7 @@ static void test_rebuild_versus_io(void)
 	__atomic_store_n(&rebuild_stop, 1, __ATOMIC_RELAXED);
 	expect(pthread_join(rebuild, NULL) == 0, "join rebuild");
 	expect(jobs[0].fail == 0 && jobs[1].fail == 0, "writes kept placing");
-	check_dead_invariant(2);
+	check_dead_invariant(2, 64);
 	while (spins++ < 10000) {
 		int ret = rs_map_rebuild_next(&cursor, &job);
 
@@ -297,7 +387,7 @@ static void test_rebuild_versus_io(void)
 	alarm(0);
 	rs_map_stats(&st);
 	expect(st.degraded_slots == 0, "two live nodes rebuild every short page");
-	check_dead_invariant(2);
+	check_dead_invariant(2, 64);
 	rs_map_exit();
 }
 
@@ -309,6 +399,7 @@ int main(void)
 	test_flip_versus_place();
 	test_update_versus_kill();
 	test_rebuild_versus_io();
+	test_range_kill();
 	if (failures) {
 		fprintf(stderr, "%d failures\n", failures);
 		return 1;

@@ -42,6 +42,12 @@ enum rs_genl_cmd {
 	RS_CMD_CHUNK_RETIRE,
 	RS_EVT_NODE_STATE,
 	RS_EVT_DATA_LOST,
+	RS_EVT_CHUNK_LOW,
+	RS_CMD_MAP_READ,
+	RS_CMD_MAP_BEGIN,
+	RS_CMD_MAP_WRITE,
+	RS_CMD_MAP_FINISH,
+	RS_CMD_GROW,
 };
 
 enum rs_genl_attr {
@@ -72,6 +78,15 @@ enum rs_genl_attr {
 	RS_A_KEY_WAIT,
 	RS_A_REBUILT,
 	RS_A_REBUILD_FAIL,
+	RS_A_REMOTE_EXT,
+	RS_A_BOUND_EXT,
+	RS_A_LOW_PCT,
+	RS_A_MAP_EPOCH,
+	RS_A_REBUILD_MBPS,
+	RS_A_PROT,
+	RS_A_MAP_CURSOR,
+	RS_A_MAP,
+	RS_A_CAPACITY,
 	__RS_A_MAX,
 };
 #define RS_A_MAX (__RS_A_MAX - 1)
@@ -112,6 +127,9 @@ u32 roswap_rebuilt_pages(void);
 u32 roswap_rebuild_failed(void);
 void rs_genl_node_state(u16 node_id, u32 state, u64 boot_id);
 void rs_genl_data_lost(u16 node_id, u32 lost);
+void rs_genl_chunk_low(u32 free_pct);
+int roswap_grow(u32 capacity_mb);
+u32 roswap_rebuild_mbps(void);
 int rs_genl_register(void);
 void rs_genl_unregister(void);
 void rs_genl_exit(void);

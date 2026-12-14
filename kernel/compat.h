@@ -20,14 +20,19 @@
 #define GENHD_FL_NO_PART GENHD_FL_NO_PART_SCAN
 #endif
 
+/* A request never crosses a 1MB extent, so its remote pages are contiguous. */
+#define ROSWAP_EXTENT_SECTORS	((1U << 20) >> SECTOR_SHIFT)
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0)
-static inline struct gendisk *roswap_alloc_disk(struct blk_mq_tag_set *set)
+static inline struct gendisk *roswap_alloc_disk(struct blk_mq_tag_set *set,
+						unsigned int max_pages)
 {
 	struct queue_limits lim = {
 		.logical_block_size = PAGE_SIZE,
 		.physical_block_size = PAGE_SIZE,
-		.max_hw_sectors = PAGE_SIZE >> SECTOR_SHIFT,
-		.max_segments = 1,
+		.max_hw_sectors = (max_pages * PAGE_SIZE) >> SECTOR_SHIFT,
+		.max_segments = max_pages,
+		.chunk_sectors = ROSWAP_EXTENT_SECTORS,
 		.dma_alignment = PAGE_SIZE - 1,
 		.max_hw_discard_sectors = (1U << 20) >> SECTOR_SHIFT,
 		.max_discard_sectors = (1U << 20) >> SECTOR_SHIFT,
@@ -37,7 +42,8 @@ static inline struct gendisk *roswap_alloc_disk(struct blk_mq_tag_set *set)
 	return blk_mq_alloc_disk(set, &lim, NULL);
 }
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
-static inline struct gendisk *roswap_alloc_disk(struct blk_mq_tag_set *set)
+static inline struct gendisk *roswap_alloc_disk(struct blk_mq_tag_set *set,
+						unsigned int max_pages)
 {
 	return blk_mq_alloc_disk(set, NULL);
 }
@@ -49,15 +55,17 @@ static inline struct gendisk *roswap_alloc_disk(struct blk_mq_tag_set *set)
 #define ROSWAP_BUSY_ITER_ARGS struct request *rq, void *data, bool reserved
 #endif
 
-static inline void roswap_apply_queue_limits(struct gendisk *disk)
+static inline void roswap_apply_queue_limits(struct gendisk *disk,
+					     unsigned int max_pages)
 {
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 9, 0)
 	struct request_queue *q = disk->queue;
 
 	blk_queue_logical_block_size(q, PAGE_SIZE);
 	blk_queue_physical_block_size(q, PAGE_SIZE);
-	blk_queue_max_hw_sectors(q, PAGE_SIZE >> SECTOR_SHIFT);
-	blk_queue_max_segments(q, 1);
+	blk_queue_max_hw_sectors(q, (max_pages * PAGE_SIZE) >> SECTOR_SHIFT);
+	blk_queue_max_segments(q, max_pages);
+	blk_queue_chunk_sectors(q, ROSWAP_EXTENT_SECTORS);
 	blk_queue_dma_alignment(q, PAGE_SIZE - 1);
 #endif
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)

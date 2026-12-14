@@ -12,6 +12,12 @@ pub const RS_CMD_NODE_SET_STATE: u8 = 6;
 pub const RS_CMD_CHUNK_RETIRE: u8 = 7;
 pub const RS_EVT_NODE_STATE: u8 = 8;
 pub const RS_EVT_DATA_LOST: u8 = 9;
+pub const RS_EVT_CHUNK_LOW: u8 = 10;
+pub const RS_CMD_MAP_READ: u8 = 11;
+pub const RS_CMD_MAP_BEGIN: u8 = 12;
+pub const RS_CMD_MAP_WRITE: u8 = 13;
+pub const RS_CMD_MAP_FINISH: u8 = 14;
+pub const RS_CMD_GROW: u8 = 15;
 
 pub const RS_NODE_UP: u32 = 0;
 pub const RS_NODE_SUSPECT: u32 = 1;
@@ -42,6 +48,15 @@ pub const RS_A_HEDGE_WON: u16 = 23;
 pub const RS_A_KEY_WAIT: u16 = 24;
 pub const RS_A_REBUILT: u16 = 25;
 pub const RS_A_REBUILD_FAIL: u16 = 26;
+pub const RS_A_REMOTE_EXT: u16 = 27;
+pub const RS_A_BOUND_EXT: u16 = 28;
+pub const RS_A_LOW_PCT: u16 = 29;
+pub const RS_A_MAP_EPOCH: u16 = 30;
+pub const RS_A_REBUILD_MBPS: u16 = 31;
+pub const RS_A_PROT: u16 = 32;
+pub const RS_A_MAP_CURSOR: u16 = 33;
+pub const RS_A_MAP: u16 = 34;
+pub const RS_A_CAPACITY: u16 = 35;
 
 const AF_NETLINK: i32 = 16;
 const SOCK_RAW: i32 = 3;
@@ -99,6 +114,12 @@ pub struct KernelStats {
     pub key_wait_hits: u32,
     pub rebuilt_pages: u32,
     pub rebuild_failed: u32,
+    pub remote_extents: u32,
+    pub bound_extents: u32,
+    pub map_epoch: u64,
+    pub rebuild_mbps: u32,
+    pub protection: u32,
+    pub capacity_mb: u32,
     pub nodes: Vec<NodeInfo>,
 }
 
@@ -119,6 +140,9 @@ pub enum KernelEvent {
     DataLost {
         node_id: u16,
         lost: u32,
+    },
+    ChunkLow {
+        free_pct: u32,
     },
 }
 
@@ -181,6 +205,36 @@ impl GenlClient {
             msg.put_u16(RS_A_NODE_ID, node_id);
             msg.put_u32(RS_A_CHUNK_GID, gid);
         })
+    }
+
+    pub fn map_read(&mut self, cursor: u32) -> io::Result<(u32, Vec<u8>)> {
+        let payload = self.command_payload(RS_CMD_MAP_READ, |msg| {
+            msg.put_u32(RS_A_MAP_CURSOR, cursor);
+        })?;
+        let attrs = parse_attrs(&payload);
+        let next = attr_u32(&attrs, RS_A_MAP_CURSOR)?;
+        let blob = attrs
+            .into_iter()
+            .find(|(attr, _)| *attr == RS_A_MAP)
+            .map(|(_, bytes)| bytes)
+            .unwrap_or_default();
+        Ok((next, blob))
+    }
+
+    pub fn map_begin(&mut self) -> io::Result<()> {
+        self.command(RS_CMD_MAP_BEGIN, |_| {})
+    }
+
+    pub fn map_write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.command(RS_CMD_MAP_WRITE, |msg| msg.put_bytes(RS_A_MAP, bytes))
+    }
+
+    pub fn map_finish(&mut self) -> io::Result<()> {
+        self.command(RS_CMD_MAP_FINISH, |_| {})
+    }
+
+    pub fn grow(&mut self, capacity_mb: u32) -> io::Result<()> {
+        self.command(RS_CMD_GROW, |msg| msg.put_u32(RS_A_CAPACITY, capacity_mb))
     }
 
     pub fn join_events(&mut self) -> io::Result<()> {
@@ -435,6 +489,12 @@ fn stats_from_payload(payload: &[u8]) -> io::Result<KernelStats> {
         key_wait_hits: attr_u32(&attrs, RS_A_KEY_WAIT).unwrap_or(0),
         rebuilt_pages: attr_u32(&attrs, RS_A_REBUILT).unwrap_or(0),
         rebuild_failed: attr_u32(&attrs, RS_A_REBUILD_FAIL).unwrap_or(0),
+        remote_extents: attr_u32(&attrs, RS_A_REMOTE_EXT).unwrap_or(0),
+        bound_extents: attr_u32(&attrs, RS_A_BOUND_EXT).unwrap_or(0),
+        map_epoch: attr_u64(&attrs, RS_A_MAP_EPOCH).unwrap_or(0),
+        rebuild_mbps: attr_u32(&attrs, RS_A_REBUILD_MBPS).unwrap_or(0),
+        protection: attr_u32(&attrs, RS_A_PROT).unwrap_or(0),
+        capacity_mb: attr_u32(&attrs, RS_A_CAPACITY).unwrap_or(0),
         nodes: node_list(&attrs)?,
     })
 }
@@ -487,6 +547,11 @@ fn parse_event(buf: &[u8]) -> Option<KernelEvent> {
         return None;
     }
     let attrs = parse_attrs(&buf[NLMSG_HDRLEN + GENL_HDRLEN..len]);
+    if buf[NLMSG_HDRLEN] == RS_EVT_CHUNK_LOW {
+        return Some(KernelEvent::ChunkLow {
+            free_pct: attr_u32(&attrs, RS_A_LOW_PCT).ok()?,
+        });
+    }
     let node_id = attr_u16(&attrs, RS_A_NODE_ID).ok()?;
     match buf[NLMSG_HDRLEN] {
         RS_EVT_NODE_STATE => Some(KernelEvent::NodeState {
@@ -600,8 +665,14 @@ mod tests {
                 RS_CMD_CHUNK_RETIRE,
                 RS_EVT_NODE_STATE,
                 RS_EVT_DATA_LOST,
+                RS_EVT_CHUNK_LOW,
+                RS_CMD_MAP_READ,
+                RS_CMD_MAP_BEGIN,
+                RS_CMD_MAP_WRITE,
+                RS_CMD_MAP_FINISH,
+                RS_CMD_GROW,
             ],
-            [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         );
         assert_eq!(RS_A_NODE_ID, 1);
         assert_eq!(RS_A_ADDR, 2);
@@ -623,6 +694,21 @@ mod tests {
         assert_eq!(RS_A_KEY_WAIT, 24);
         assert_eq!(RS_A_REBUILT, 25);
         assert_eq!(RS_A_REBUILD_FAIL, 26);
+        assert_eq!(
+            [RS_A_REMOTE_EXT, RS_A_BOUND_EXT, RS_A_LOW_PCT],
+            [27, 28, 29]
+        );
+        assert_eq!(
+            [
+                RS_A_MAP_EPOCH,
+                RS_A_REBUILD_MBPS,
+                RS_A_PROT,
+                RS_A_MAP_CURSOR,
+                RS_A_MAP,
+                RS_A_CAPACITY,
+            ],
+            [30, 31, 32, 33, 34, 35]
+        );
         assert_eq!([RS_NODE_UP, RS_NODE_SUSPECT, RS_NODE_DEAD], [0, 1, 2]);
         assert_eq!(GENL_ID_CTRL, 0x10);
         assert_eq!(CTRL_CMD_GETFAMILY, 3);
@@ -767,6 +853,12 @@ mod tests {
                 key_wait_hits: 0,
                 rebuilt_pages: 0,
                 rebuild_failed: 0,
+                remote_extents: 0,
+                bound_extents: 0,
+                map_epoch: 0,
+                rebuild_mbps: 0,
+                protection: 0,
+                capacity_mb: 0,
                 nodes: Vec::new(),
             }
         );
@@ -775,6 +867,8 @@ mod tests {
         msg.put_u32(RS_A_KEY_WAIT, 9);
         msg.put_u32(RS_A_REBUILT, 10);
         msg.put_u32(RS_A_REBUILD_FAIL, 11);
+        msg.put_u32(RS_A_REMOTE_EXT, 12);
+        msg.put_u32(RS_A_BOUND_EXT, 13);
         msg.finish();
         let counted = stats_from_payload(payload(&msg)).unwrap();
         assert_eq!(counted.hedge_sent, 7);
@@ -782,6 +876,8 @@ mod tests {
         assert_eq!(counted.key_wait_hits, 9);
         assert_eq!(counted.rebuilt_pages, 10);
         assert_eq!(counted.rebuild_failed, 11);
+        assert_eq!(counted.remote_extents, 12);
+        assert_eq!(counted.bound_extents, 13);
         let mut bad = msg.clone();
         bad.put_bytes(RS_A_NODE_LIST, &[2, 0, 1, 0, 9]);
         bad.finish();
@@ -843,6 +939,13 @@ mod tests {
                 node_id: 3,
                 lost: 4,
             })
+        );
+        let mut low = Msg::new(9, 0, 0, RS_EVT_CHUNK_LOW);
+        low.put_u32(RS_A_LOW_PCT, 7);
+        low.finish();
+        assert_eq!(
+            parse_event(&low.buf),
+            Some(KernelEvent::ChunkLow { free_pct: 7 })
         );
         assert_eq!(parse_event(&[0, 1, 2]), None);
 

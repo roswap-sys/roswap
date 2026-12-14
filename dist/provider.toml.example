@@ -1,0 +1,16 @@
+role = "provider"
+
+[provider]
+device_name = ""
+listen_addr = "10.0.0.2:18515"
+grpc_addr = "0.0.0.0:12220"
+mem_dir = "/var/lib/roswap/chunks"
+chunk_size_mb = 512
+num_chunks = 1
+node_id = 1
+controller_addr = "10.0.0.1:12221"
+# token = "change-me"
+# tls_cert = "/etc/roswap/cert.pem"
+# tls_key = "/etc/roswap/key.pem"
+# tls_ca = "/etc/roswap/ca.pem"
+# tls_name = "roswap"

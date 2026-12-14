@@ -31,7 +31,13 @@ from env import (
     port_listening,
     require_files,
     require_root,
+    STACK_CGROUP,
+    fence_swap,
+    join_stack_cgroup,
     say,
+    stack_cgroup,
+    swapoff_roswap,
+    unfence_swap,
     setup_memcg,
     stop_pid,
     swap_used_kb,
@@ -60,6 +66,8 @@ class Cluster:
         self.want_links = 1
         self.want_nodes = 1
         self.providers = 1
+        self.num_chunks = 2
+        self.transport = "rdma"
         self._dev = ""
         self._ip = ""
 
@@ -112,12 +120,21 @@ class Cluster:
 
     def stop_stack(self) -> None:
         self.stop_io()
-        subprocess.run(["swapoff", "/dev/roswap0"], check=False)
-        subprocess.run(["rmdir", str(CGROUP)], check=False)
-        self.unload()
+        stuck = None
+        try:
+            swapoff_roswap()
+        except E2EError as err:
+            stuck = err
+        unfence_swap()
+        if stuck is None:
+            subprocess.run(["rmdir", str(CGROUP)], check=False)
+            self.unload()
         for key in list(self.procs):
             self._stop_key(key)
         self.close_genl()
+        subprocess.run(["rmdir", str(STACK_CGROUP)], check=False)
+        if stuck is not None:
+            raise stuck
 
     def _stop_key(self, key: str) -> None:
         proc = self.procs.pop(key, None)
@@ -143,10 +160,12 @@ class Cluster:
     def start_controller(self) -> None:
         say("starting controller")
         log = open(self.log_dir / "controller.log", "w", encoding="utf-8")
+        stack_cgroup()
         proc = subprocess.Popen(
             [str(ROSWAPD), str(self.log_dir / "controller.toml")],
             stdout=log,
             stderr=subprocess.STDOUT,
+            preexec_fn=join_stack_cgroup,
         )
         self.procs["controller"] = proc
         wait_until("controller listening", 20, lambda: self._ready("controller", CTRL_PORT, None))
@@ -172,11 +191,14 @@ class Cluster:
             .replace("@MEM_DIR@", str(mem))
             .replace("@NODE_ID@", str(node_id))
             .replace("node_epoch = 1", f"node_epoch = {epoch}")
+            .replace("num_chunks = 2", f"num_chunks = {self.num_chunks}")
         )
         if controller is None:
             text = text.replace(f'controller_addr = "{CTRL_ADDR}"', 'controller_addr = ""')
         elif controller != CTRL_ADDR:
             text = text.replace(CTRL_ADDR, controller)
+        if self.transport == "tcp":
+            text += '\ntransport = "tcp"\n'
         cfg.write_text(text)
         log_path = self.log_dir / (f"provider-{node_id}.log" if node_id != 1 else "provider.log")
         say(f"starting provider {node_id}")
@@ -186,11 +208,13 @@ class Cluster:
             env["ROSWAP_TEST_BOOT_ID"] = boot_id
         else:
             env.pop("ROSWAP_TEST_BOOT_ID", None)
+        stack_cgroup()
         proc = subprocess.Popen(
             [str(ROSWAPD), str(cfg)],
             stdout=log,
             stderr=subprocess.STDOUT,
             env=env,
+            preexec_fn=join_stack_cgroup,
         )
         self.procs[f"provider-{node_id}"] = proc
         wait_until(
@@ -236,6 +260,7 @@ class Cluster:
         wait_until(f"provider {node_id} port free", 10, lambda: not port_listening(grpc_port(node_id)))
 
     def load(self, capacity_mb: int = CAPACITY_MB, extra: tuple[str, ...] = ()) -> None:
+        extra = (*extra, *os.environ.get("ROSWAP_E2E_PARAMS", "").split())
         say("loading roswap.ko " + " ".join(extra))
         subprocess.run(["modprobe", "-q", "rdma_cm"], check=False)
         cmd = [
@@ -283,15 +308,19 @@ class Cluster:
         dead_after: int = 30,
         capacity_mb: int = CAPACITY_MB,
         extra: tuple[str, ...] = (),
+        transport: str = "rdma",
     ) -> None:
         self.providers = providers
-        self.want_chunks = providers * 2
+        self.transport = transport
+        self.want_chunks = providers * self.num_chunks
         self.want_links = providers
         self.want_nodes = providers
         self.set_dead_after(dead_after)
         params = list(extra)
         if protection:
             params.append(f"protection={protection}")
+        if transport == "tcp":
+            params.append("transport=tcp")
         self.start_controller()
         self.load(capacity_mb, tuple(params))
         for node_id in range(1, providers + 1):
@@ -428,6 +457,7 @@ class Cluster:
 
     def setup_swap(self) -> None:
         subprocess.run(["swapoff", "-a"], check=False)
+        fence_swap()
         subprocess.run(["mkswap", "/dev/roswap0"], check=True, capture_output=True)
         subprocess.run(["swapon", "-p", "100", "/dev/roswap0"], check=True)
 

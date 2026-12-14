@@ -23,7 +23,11 @@ enum {
 	MODE_DISCARD,
 	MODE_ENOSPC,
 	MODE_STRESS,
+	MODE_MULTI,
+	MODE_MULTIREAD,
 };
+
+#define MULTI_PAGES 64
 
 static int fail(const char *what)
 {
@@ -305,6 +309,126 @@ static int enospc_check(int fd, unsigned long long nbytes)
 	return ret;
 }
 
+/*
+ * Spans written by multi and checked by multiread: one request-sized span,
+ * one split by the block layer, one crossing the 1 MiB extent boundary and
+ * a 64 KiB span in a discarded extent with only its second page written.
+ */
+struct span {
+	off_t off;
+	unsigned pages;
+	uint32_t seed;
+};
+
+static const struct span spans[] = {
+	{ 0, 16, 0x51 },
+	{ 64 * PAGE, 64, 0x52 },
+	{ (1 << 20) - 8 * PAGE, 16, 0x53 },
+};
+
+#define SPARSE_OFF ((off_t)2 << 20)
+#define SPARSE_SEED 0x54
+
+static int range_io(int fd, uint8_t *buf, off_t off, unsigned pages, int write)
+{
+	if (xfer(fd, buf, (size_t)pages * PAGE, off, write) < 0)
+		return fail(write ? "pwrite range" : "pread range");
+	return 0;
+}
+
+static int range_ok(const uint8_t *got, off_t off, unsigned pages, uint32_t seed)
+{
+	unsigned i;
+
+	for (i = 0; i < pages; i++) {
+		off_t at = off + (off_t)i * PAGE;
+
+		if (!page_ok(got + (size_t)i * PAGE, at, seed + i)) {
+			fprintf(stderr, "range mismatch at offset %lld\n", (long long)at);
+			return 0;
+		}
+	}
+	return 1;
+}
+
+static int sparse_ok(const uint8_t *got)
+{
+	unsigned i;
+	size_t b;
+
+	for (i = 0; i < 16; i++) {
+		const uint8_t *p = got + (size_t)i * PAGE;
+
+		if (i == 1) {
+			if (!page_ok(p, SPARSE_OFF + PAGE, SPARSE_SEED)) {
+				fprintf(stderr, "sparse data page mismatch\n");
+				return 0;
+			}
+			continue;
+		}
+		for (b = 0; b < PAGE; b++) {
+			if (p[b]) {
+				fprintf(stderr, "sparse page %u byte %zu is %#x, want 0\n",
+					i, b, p[b]);
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+static int multi_read(int fd, uint8_t *got)
+{
+	size_t i;
+
+	for (i = 0; i < sizeof(spans) / sizeof(spans[0]); i++) {
+		memset(got, 0x5a, (size_t)spans[i].pages * PAGE);
+		if (range_io(fd, got, spans[i].off, spans[i].pages, 0))
+			return 1;
+		if (!range_ok(got, spans[i].off, spans[i].pages, spans[i].seed))
+			return 1;
+	}
+	memset(got, 0x5a, 16 * PAGE);
+	if (range_io(fd, got, SPARSE_OFF, 16, 0))
+		return 1;
+	return !sparse_ok(got);
+}
+
+static int multi_check(int fd, unsigned long long nbytes, int write)
+{
+	uint8_t *buf, *got;
+	size_t i;
+	unsigned p;
+	int ret = 0;
+
+	if (nbytes < (unsigned long long)SPARSE_OFF + (1 << 20)) {
+		fprintf(stderr, "device is too small for multi\n");
+		return 1;
+	}
+	if (posix_memalign((void **)&buf, PAGE, MULTI_PAGES * PAGE) ||
+	    posix_memalign((void **)&got, PAGE, MULTI_PAGES * PAGE))
+		return fail("posix_memalign");
+	for (i = 0; write && !ret && i < sizeof(spans) / sizeof(spans[0]); i++) {
+		for (p = 0; p < spans[i].pages; p++)
+			fill_page(buf + (size_t)p * PAGE, spans[i].off + (off_t)p * PAGE,
+				  spans[i].seed + p);
+		ret = range_io(fd, buf, spans[i].off, spans[i].pages, 1);
+	}
+	if (write && !ret)
+		ret = discard_range(fd, SPARSE_OFF, 1 << 20);
+	if (write && !ret) {
+		fill_page(buf, SPARSE_OFF + PAGE, SPARSE_SEED);
+		ret = range_io(fd, buf, SPARSE_OFF + PAGE, 1, 1);
+	}
+	if (!ret)
+		ret = multi_read(fd, got);
+	free(buf);
+	free(got);
+	if (!ret)
+		printf("%s ok\n", write ? "multi" : "multiread");
+	return ret;
+}
+
 struct stress {
 	int fd;
 	int id;
@@ -418,13 +542,17 @@ static int mode_of(const char *name)
 		return MODE_ENOSPC;
 	if (!strcmp(name, "stress"))
 		return MODE_STRESS;
+	if (!strcmp(name, "multi"))
+		return MODE_MULTI;
+	if (!strcmp(name, "multiread"))
+		return MODE_MULTIREAD;
 	return -1;
 }
 
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"usage: %s [file] [--mode smoke|verify|zero|discard|enospc|stress] [-t n] [-s MiB] [-d sec]\n",
+		"usage: %s [file] [--mode smoke|verify|zero|discard|enospc|stress|multi|multiread] [-t n] [-s MiB] [-d sec]\n",
 		prog);
 }
 
@@ -482,6 +610,10 @@ int main(int argc, char **argv)
 		break;
 	case MODE_ENOSPC:
 		ret = enospc_check(fd, nbytes);
+		break;
+	case MODE_MULTI:
+	case MODE_MULTIREAD:
+		ret = multi_check(fd, nbytes, mode == MODE_MULTI);
 		break;
 	default:
 		ret = stress(fd, nbytes, threads, size_mb, seconds);

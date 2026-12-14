@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+use crate::auth::{self, TokenSend, TlsFiles};
 use crate::controller::ChunkReport;
 use crate::genl::NodeHb;
 use crate::proto::cluster_service_client::ClusterServiceClient;
@@ -7,7 +8,7 @@ use crate::provider::ChunkExport;
 use log::warn;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tonic::Request;
@@ -17,21 +18,13 @@ pub fn spawn(
     node_id: u16,
     epoch: u32,
     listen: String,
-    chunks: Vec<ChunkExport>,
+    chunks: Arc<Mutex<Vec<ChunkExport>>>,
     hb: NodeHb,
+    token: String,
+    tls: TlsFiles,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let chunks: Vec<ChunkReport> = chunks
-            .into_iter()
-            .map(|chunk| ChunkReport {
-                gid: chunk.gid,
-                epoch: chunk.epoch,
-                raddr: chunk.raddr,
-                rkey: chunk.rkey,
-                size_mb: chunk.size_mb,
-            })
-            .collect();
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -44,28 +37,9 @@ pub fn spawn(
             }
         };
         rt.block_on(register_loop(
-            addr, node_id, epoch, listen, chunks, hb, stop,
+            addr, node_id, epoch, listen, chunks, hb, token, tls, stop,
         ));
     })
-}
-
-async fn register_loop(
-    addr: SocketAddr,
-    node_id: u16,
-    epoch: u32,
-    listen: String,
-    chunks: Vec<ChunkReport>,
-    hb: NodeHb,
-    stop: Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::Relaxed) {
-        if let Err(err) = one_session(addr, node_id, epoch, &listen, &chunks, hb, &stop).await {
-            warn!("controller registration failed: {err}");
-        }
-        if wait_stop(&stop, Duration::from_secs(1)).await {
-            break;
-        }
-    }
 }
 
 pub(crate) fn join_request(node_id: u16, epoch: u32, listen: &str, hb: NodeHb) -> JoinRequest {
@@ -106,23 +80,79 @@ pub(crate) fn heartbeat_request(
     }
 }
 
+fn reports(chunks: &Mutex<Vec<ChunkExport>>) -> Vec<ChunkReport> {
+    chunks
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .iter()
+        .map(|chunk| ChunkReport {
+            gid: chunk.gid,
+            epoch: chunk.epoch,
+            raddr: chunk.raddr,
+            rkey: chunk.rkey,
+            size_mb: chunk.size_mb,
+        })
+        .collect()
+}
+
+async fn register_loop(
+    addr: SocketAddr,
+    node_id: u16,
+    epoch: u32,
+    listen: String,
+    chunks: Arc<Mutex<Vec<ChunkExport>>>,
+    hb: NodeHb,
+    token: String,
+    tls: TlsFiles,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        if let Err(err) = one_session(
+            addr,
+            node_id,
+            epoch,
+            &listen,
+            &chunks,
+            hb,
+            &token,
+            &tls,
+            &stop,
+        )
+        .await
+        {
+            warn!("controller registration failed: {err}");
+        }
+        if wait_stop(&stop, Duration::from_secs(1)).await {
+            break;
+        }
+    }
+}
+
 async fn one_session(
     addr: SocketAddr,
     node_id: u16,
     epoch: u32,
     listen: &str,
-    chunks: &[ChunkReport],
+    chunks: &Mutex<Vec<ChunkExport>>,
     hb: NodeHb,
+    token: &str,
+    tls: &TlsFiles,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut client = ClusterServiceClient::connect(format!("http://{addr}")).await?;
+    let channel = auth::connect(addr, tls).await?;
+    let mut client =
+        ClusterServiceClient::with_interceptor(channel, TokenSend(std::sync::Arc::from(token)));
     client
         .join(Request::new(join_request(node_id, epoch, listen, hb)))
         .await?;
     while !stop.load(Ordering::Relaxed) {
         client
             .heartbeat(Request::new(heartbeat_request(
-                node_id, epoch, listen, chunks, hb,
+                node_id,
+                epoch,
+                listen,
+                &reports(chunks),
+                hb,
             )))
             .await?;
         if wait_stop(stop, Duration::from_secs(1)).await {
@@ -225,6 +255,34 @@ mod tests {
         ) -> Result<Response<GetClusterResponse>, Status> {
             Ok(Response::new(GetClusterResponse { nodes: Vec::new() }))
         }
+
+        async fn condemn(
+            &self,
+            _request: tonic::Request<crate::proto::CondemnRequest>,
+        ) -> Result<Response<crate::proto::CondemnResponse>, Status> {
+            Ok(Response::new(crate::proto::CondemnResponse {}))
+        }
+
+        async fn drain(
+            &self,
+            _request: tonic::Request<crate::proto::DrainRequest>,
+        ) -> Result<Response<crate::proto::DrainResponse>, Status> {
+            Ok(Response::new(crate::proto::DrainResponse {}))
+        }
+
+        async fn grow(
+            &self,
+            _request: tonic::Request<crate::proto::GrowRequest>,
+        ) -> Result<Response<crate::proto::GrowResponse>, Status> {
+            Ok(Response::new(crate::proto::GrowResponse { capacity_mb: 0 }))
+        }
+
+        async fn checkpoint(
+            &self,
+            _request: tonic::Request<crate::proto::CheckpointRequest>,
+        ) -> Result<Response<crate::proto::CheckpointResponse>, Status> {
+            Ok(Response::new(crate::proto::CheckpointResponse { map_epoch: 0 }))
+        }
     }
 
     #[tokio::test]
@@ -267,8 +325,10 @@ mod tests {
                 3,
                 1,
                 "10.0.0.3:18515".to_string(),
-                Vec::new(),
+                Arc::new(Mutex::new(Vec::new())),
                 hb,
+                String::new(),
+                TlsFiles::default(),
                 stop_reg,
             )
             .await;

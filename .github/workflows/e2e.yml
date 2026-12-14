@@ -102,6 +102,22 @@ jobs:
       timeout-minutes: 8
       run: sudo python3 tests/e2e/run.py rebuild
 
+    - name: Overcommit
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py overcommit
+
+    - name: Multipage
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py multipage
+
+    - name: TCP transport
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py tcp
+
+    - name: Map restore
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py persist
+
     - name: Collect logs
       if: failure()
       run: |
@@ -117,6 +133,65 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: e2e-logs-host
+        path: e2e-logs
+        if-no-files-found: ignore
+
+  siw:
+    name: e2e on soft-iwarp
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install build dependencies
+      run: |
+        bash .github/scripts/apt-install.sh \
+          build-essential linux-headers-$(uname -r) python3 \
+          libibverbs-dev librdmacm-dev protobuf-compiler
+
+    - uses: Swatinem/rust-cache@v2
+
+    - name: Build
+      run: |
+        make -C kernel
+        cargo build --locked --release --bins
+        make -C tools
+
+    - name: Setup Soft-iWARP
+      run: sudo python3 tests/e2e/run.py --setup-siw
+
+    - name: Block device
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py --link siw blk
+
+    - name: Swap
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py --link siw swap
+
+    - name: Two replicas
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py --link siw replica2
+
+    - name: Multipage
+      timeout-minutes: 8
+      run: sudo python3 tests/e2e/run.py --link siw multipage
+
+    - name: Collect logs
+      if: failure()
+      run: |
+        mkdir -p e2e-logs
+        sudo dmesg > e2e-logs/dmesg.txt || true
+        if [ -d /tmp/roswap-e2e ]; then
+          sudo cp -a /tmp/roswap-e2e/. e2e-logs/
+        fi
+        sudo chown -R "$(id -u):$(id -g)" e2e-logs
+
+    - name: Upload logs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: e2e-logs-siw
         path: e2e-logs
         if-no-files-found: ignore
 

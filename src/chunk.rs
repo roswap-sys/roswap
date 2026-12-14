@@ -14,7 +14,8 @@ pub struct Chunk {
     pub gid: u32,
     pub epoch: u32,
     pub file_path: PathBuf,
-    mr: NonNull<sys::ibv_mr>,
+    mr: Option<NonNull<sys::ibv_mr>>,
+    rkey: u32,
     addr: NonNull<c_void>,
     len: usize,
 }
@@ -95,11 +96,42 @@ impl Chunk {
             }
         };
 
+        let rkey = unsafe { mr.as_ref().rkey };
         Ok(Self {
             gid,
             epoch,
             file_path,
-            mr,
+            mr: Some(mr),
+            rkey,
+            addr,
+            len,
+        })
+    }
+
+    /// File-backed chunk with no MR. `rkey` is the token the TCP provider checks.
+    pub fn create_plain(
+        dir: &Path,
+        gid: u32,
+        epoch: u32,
+        len: usize,
+        rkey: u32,
+    ) -> io::Result<Self> {
+        let (addr, file_path, len) = map_chunk_file(dir, gid, epoch, len)?;
+        if rkey == 0 {
+            unsafe {
+                sys::munmap(addr.as_ptr(), len);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tcp rkey must be non-zero",
+            ));
+        }
+        Ok(Self {
+            gid,
+            epoch,
+            file_path,
+            mr: None,
+            rkey,
             addr,
             len,
         })
@@ -115,11 +147,15 @@ impl Chunk {
     }
 
     pub fn lkey(&self) -> u32 {
-        unsafe { self.mr.as_ref().lkey }
+        self.mr.map(|mr| unsafe { mr.as_ref().lkey }).unwrap_or(0)
     }
 
     pub fn rkey(&self) -> u32 {
-        unsafe { self.mr.as_ref().rkey }
+        self.rkey
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.addr.as_ptr() as *mut u8
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -148,10 +184,67 @@ fn prefault_after_huge_hint(addr: *mut u8, len: usize) {
     }
 }
 
+fn map_chunk_file(
+    dir: &Path,
+    gid: u32,
+    epoch: u32,
+    len: usize,
+) -> io::Result<(NonNull<c_void>, PathBuf, usize)> {
+    if len == 0 || !len.is_multiple_of(1 << 20) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chunk size must be a positive multiple of 1 MiB",
+        ));
+    }
+    fs::create_dir_all(dir)?;
+    let file_path = dir.join(format!("chunk-{gid}-{epoch}"));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&file_path)?;
+    let existing = file.metadata()?.len();
+    if existing == 0 {
+        file.set_len(len as u64)?;
+    } else if existing != len as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "chunk file {} is {existing} bytes, expected {len}",
+                file_path.display()
+            ),
+        ));
+    }
+    let raw_addr = unsafe {
+        sys::mmap(
+            std::ptr::null_mut(),
+            len,
+            sys::PROT_READ | sys::PROT_WRITE,
+            sys::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if raw_addr == sys::MAP_FAILED || raw_addr.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let addr = unsafe { NonNull::new_unchecked(raw_addr) };
+    unsafe {
+        let _ = sys::madvise(addr.as_ptr(), len, sys::MADV_HUGEPAGE);
+        if sys::madvise(addr.as_ptr(), len, sys::MADV_POPULATE_WRITE) != 0 {
+            prefault_after_huge_hint(addr.as_ptr() as *mut u8, len);
+        }
+    }
+    Ok((addr, file_path, len))
+}
+
 impl Drop for Chunk {
     fn drop(&mut self) {
         unsafe {
-            let _ = sys::ibv_dereg_mr(self.mr.as_ptr());
+            if let Some(mr) = self.mr {
+                let _ = sys::ibv_dereg_mr(mr.as_ptr());
+            }
             let _ = sys::munmap(self.addr.as_ptr(), self.len);
         }
     }
@@ -167,8 +260,9 @@ pub struct HeartbeatLayout {
 }
 
 pub struct HeartbeatPage {
-    mr: NonNull<sys::ibv_mr>,
+    mr: Option<NonNull<sys::ibv_mr>>,
     ptr: NonNull<HeartbeatLayout>,
+    rkey: u32,
 }
 
 unsafe impl Send for HeartbeatPage {}
@@ -206,7 +300,41 @@ impl HeartbeatPage {
             }
         };
 
-        Ok(Self { mr, ptr })
+        let rkey = unsafe { mr.as_ref().rkey };
+        Ok(Self {
+            mr: Some(mr),
+            ptr,
+            rkey,
+        })
+    }
+
+    pub fn new_local(node_epoch: u32, boot_id_lo: u64, rkey: u32) -> io::Result<Self> {
+        if rkey == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tcp rkey must be non-zero",
+            ));
+        }
+        let mut raw_ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { sys::posix_memalign(&mut raw_ptr, PAGE_SIZE, PAGE_SIZE) };
+        if rc != 0 || raw_ptr.is_null() {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        unsafe {
+            std::ptr::write_bytes(raw_ptr as *mut u8, 0, PAGE_SIZE);
+        }
+        let ptr = unsafe { NonNull::new_unchecked(raw_ptr as *mut HeartbeatLayout) };
+        unsafe {
+            (*ptr.as_ptr()).tick_counter = AtomicU64::new(1);
+            (*ptr.as_ptr()).boot_id_lo = boot_id_lo;
+            (*ptr.as_ptr()).node_epoch = node_epoch;
+            (*ptr.as_ptr()).status_flags = 1;
+        }
+        Ok(Self {
+            mr: None,
+            ptr,
+            rkey,
+        })
     }
 
     pub fn tick(&self) -> u64 {
@@ -228,11 +356,15 @@ impl HeartbeatPage {
     }
 
     pub fn lkey(&self) -> u32 {
-        unsafe { self.mr.as_ref().lkey }
+        self.mr.map(|mr| unsafe { mr.as_ref().lkey }).unwrap_or(0)
     }
 
     pub fn rkey(&self) -> u32 {
-        unsafe { self.mr.as_ref().rkey }
+        self.rkey
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr() as *mut u8
     }
 
     pub fn boot_id_lo(&self) -> u64 {
@@ -243,7 +375,9 @@ impl HeartbeatPage {
 impl Drop for HeartbeatPage {
     fn drop(&mut self) {
         unsafe {
-            let _ = sys::ibv_dereg_mr(self.mr.as_ptr());
+            if let Some(mr) = self.mr {
+                let _ = sys::ibv_dereg_mr(mr.as_ptr());
+            }
             sys::free(self.ptr.as_ptr() as *mut c_void);
         }
     }

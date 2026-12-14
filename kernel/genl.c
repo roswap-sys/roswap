@@ -37,6 +37,15 @@ static const struct nla_policy rs_policy[RS_A_MAX + 1] = {
 	[RS_A_KEY_WAIT] = { .type = NLA_U32 },
 	[RS_A_REBUILT] = { .type = NLA_U32 },
 	[RS_A_REBUILD_FAIL] = { .type = NLA_U32 },
+	[RS_A_REMOTE_EXT] = { .type = NLA_U32 },
+	[RS_A_BOUND_EXT] = { .type = NLA_U32 },
+	[RS_A_LOW_PCT] = { .type = NLA_U32 },
+	[RS_A_MAP_EPOCH] = { .type = NLA_U64 },
+	[RS_A_REBUILD_MBPS] = { .type = NLA_U32 },
+	[RS_A_PROT] = { .type = NLA_U32 },
+	[RS_A_MAP_CURSOR] = { .type = NLA_U32 },
+	[RS_A_MAP] = { .type = NLA_BINARY, .len = 4096 },
+	[RS_A_CAPACITY] = { .type = NLA_U32 },
 };
 
 static const struct genl_multicast_group rs_mcgrps[] = {
@@ -205,7 +214,13 @@ static int rs_cmd_stats(struct sk_buff *skb, struct genl_info *info)
 	    rs_put_u32(msg, RS_A_HEDGE_WON, roswap_hedge_won()) ||
 	    rs_put_u32(msg, RS_A_KEY_WAIT, roswap_key_wait_hits()) ||
 	    rs_put_u32(msg, RS_A_REBUILT, roswap_rebuilt_pages()) ||
-	    rs_put_u32(msg, RS_A_REBUILD_FAIL, roswap_rebuild_failed()))
+	    rs_put_u32(msg, RS_A_REBUILD_FAIL, roswap_rebuild_failed()) ||
+	    rs_put_u32(msg, RS_A_REMOTE_EXT, st.remote_extents) ||
+	    rs_put_u32(msg, RS_A_BOUND_EXT, st.bound_extents) ||
+	    nla_put_u64_64bit(msg, RS_A_MAP_EPOCH, rs_map_epoch(), RS_A_PAD) ||
+	    rs_put_u32(msg, RS_A_REBUILD_MBPS, roswap_rebuild_mbps()) ||
+	    rs_put_u32(msg, RS_A_PROT, rs_map_protection()) ||
+	    rs_put_u32(msg, RS_A_CAPACITY, st.nr_slots >> (20 - 12)))
 		goto nospace;
 	if (nr) {
 		u8 *raw = kmalloc((size_t)nr * 4, GFP_KERNEL);
@@ -246,10 +261,16 @@ static void rs_evt_send(struct work_struct *work)
 	if (!msg)
 		goto out;
 	hdr = genlmsg_put(msg, 0, 0, &rs_family, 0,
+			  evt->kind == 2 ? RS_EVT_CHUNK_LOW :
 			  evt->kind ? RS_EVT_DATA_LOST : RS_EVT_NODE_STATE);
 	if (!hdr) {
 		nlmsg_free(msg);
 		goto out;
+	}
+	if (evt->kind == 2) {
+		if (nla_put_u32(msg, RS_A_LOW_PCT, evt->lost))
+			goto nospace;
+		goto sent;
 	}
 	if (nla_put_u16(msg, RS_A_NODE_ID, evt->node_id))
 		goto nospace;
@@ -260,6 +281,7 @@ static void rs_evt_send(struct work_struct *work)
 	} else if (nla_put_u32(msg, RS_A_LOST, evt->lost)) {
 		goto nospace;
 	}
+sent:
 	genlmsg_end(msg, hdr);
 	err = genlmsg_multicast(&rs_family, msg, 0, 0, GFP_KERNEL);
 	if (err && err != -ESRCH)
@@ -300,6 +322,103 @@ void rs_genl_data_lost(u16 node_id, u32 lost)
 	rs_evt_queue(node_id, 0, 0, lost, 1);
 }
 
+void rs_genl_chunk_low(u32 free_pct)
+{
+	rs_evt_queue(0, 0, 0, free_pct, 2);
+}
+
+#define RS_MAP_BATCH 8
+
+static int rs_cmd_map_read(struct sk_buff *skb, struct genl_info *info)
+{
+	struct rs_map_rec *recs;
+	struct sk_buff *msg;
+	void *hdr;
+	u32 cursor = 0, n = 0, next = 0;
+	int ret;
+
+	(void)skb;
+	recs = kmalloc(sizeof(*recs) * RS_MAP_BATCH, GFP_KERNEL);
+	if (!recs)
+		return -ENOMEM;
+	if (info->attrs[RS_A_MAP_CURSOR])
+		cursor = nla_get_u32(info->attrs[RS_A_MAP_CURSOR]);
+	ret = rs_map_export(cursor, recs, RS_MAP_BATCH, &n, &next);
+	if (ret) {
+		kfree(recs);
+		return ret;
+	}
+	msg = genlmsg_new(NLMSG_GOODSIZE, GFP_KERNEL);
+	if (!msg) {
+		kfree(recs);
+		return -ENOMEM;
+	}
+	hdr = genlmsg_put_reply(msg, info, &rs_family, 0, RS_CMD_MAP_READ);
+	if (!hdr) {
+		nlmsg_free(msg);
+		kfree(recs);
+		return -ENOMEM;
+	}
+	if (nla_put_u32(msg, RS_A_MAP_CURSOR, next) ||
+	    (n && nla_put(msg, RS_A_MAP, n * sizeof(*recs), recs))) {
+		nlmsg_free(msg);
+		kfree(recs);
+		return -EMSGSIZE;
+	}
+	kfree(recs);
+	genlmsg_end(msg, hdr);
+	return genlmsg_reply(msg, info);
+}
+
+static int rs_cmd_map_begin(struct sk_buff *skb, struct genl_info *info)
+{
+	(void)skb;
+	(void)info;
+	return rs_map_import_begin();
+}
+
+static int rs_cmd_map_write(struct sk_buff *skb, struct genl_info *info)
+{
+	const struct rs_map_rec *rec;
+	u32 len, n, i;
+	int ret;
+
+	(void)skb;
+	ret = rs_need(info, RS_A_MAP);
+	if (ret)
+		return ret;
+	len = nla_len(info->attrs[RS_A_MAP]);
+	if (!len || len % sizeof(*rec))
+		return -EINVAL;
+	rec = nla_data(info->attrs[RS_A_MAP]);
+	n = len / sizeof(*rec);
+	for (i = 0; i < n; i++) {
+		ret = rs_map_import(&rec[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static int rs_cmd_map_finish(struct sk_buff *skb, struct genl_info *info)
+{
+	(void)skb;
+	(void)info;
+	rs_map_import_finish();
+	return 0;
+}
+
+static int rs_cmd_grow(struct sk_buff *skb, struct genl_info *info)
+{
+	int ret;
+
+	(void)skb;
+	ret = rs_need(info, RS_A_CAPACITY);
+	if (ret)
+		return ret;
+	return roswap_grow(nla_get_u32(info->attrs[RS_A_CAPACITY]));
+}
+
 static const struct genl_ops rs_ops[] = {
 	{
 		.cmd = RS_CMD_NODE_ADD,
@@ -335,6 +454,31 @@ static const struct genl_ops rs_ops[] = {
 		.cmd = RS_CMD_CHUNK_RETIRE,
 		.flags = GENL_ADMIN_PERM,
 		.doit = rs_cmd_chunk_retire,
+	},
+	{
+		.cmd = RS_CMD_MAP_READ,
+		.flags = GENL_ADMIN_PERM,
+		.doit = rs_cmd_map_read,
+	},
+	{
+		.cmd = RS_CMD_MAP_BEGIN,
+		.flags = GENL_ADMIN_PERM,
+		.doit = rs_cmd_map_begin,
+	},
+	{
+		.cmd = RS_CMD_MAP_WRITE,
+		.flags = GENL_ADMIN_PERM,
+		.doit = rs_cmd_map_write,
+	},
+	{
+		.cmd = RS_CMD_MAP_FINISH,
+		.flags = GENL_ADMIN_PERM,
+		.doit = rs_cmd_map_finish,
+	},
+	{
+		.cmd = RS_CMD_GROW,
+		.flags = GENL_ADMIN_PERM,
+		.doit = rs_cmd_grow,
 	},
 };
 

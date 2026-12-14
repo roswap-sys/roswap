@@ -1,0 +1,14 @@
+[Unit]
+Description=Load the RoSwap kernel module
+DefaultDependencies=no
+After=systemd-modules-load.service
+Before=roswap-controller.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/roswap/load-module.sh
+ExecStop=/sbin/rmmod roswap
+
+[Install]
+WantedBy=multi-user.target

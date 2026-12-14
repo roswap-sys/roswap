@@ -2,6 +2,7 @@
 #ifndef _ROSWAP_MAP_USER_H
 #define _ROSWAP_MAP_USER_H
 
+#include <assert.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>

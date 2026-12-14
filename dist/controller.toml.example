@@ -1,0 +1,11 @@
+role = "controller"
+
+[controller]
+listen_addr = "0.0.0.0:12221"
+dead_after_s = 10
+map_path = "/var/lib/roswap/map.bin"
+# token = "change-me"
+# tls_cert = "/etc/roswap/cert.pem"
+# tls_key = "/etc/roswap/key.pem"
+# tls_ca = "/etc/roswap/ca.pem"
+# tls_name = "roswap"

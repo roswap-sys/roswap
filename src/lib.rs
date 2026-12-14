@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
+pub mod auth;
 pub mod chunk;
 pub mod config;
 pub mod controller;
+pub mod mapfile;
+pub mod fork_reclaim;
 pub mod genl;
 pub mod proto;
 pub mod provider;
@@ -9,3 +12,4 @@ pub mod rdma;
 pub mod register;
 pub mod rpc;
 pub mod sys;
+pub mod tcp;

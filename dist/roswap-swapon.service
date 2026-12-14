@@ -1,0 +1,13 @@
+[Unit]
+Description=Enable swap on /dev/roswap0
+After=roswap-module.service roswap-controller.service
+Requires=roswap-controller.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/roswap/swapon.sh
+ExecStop=/sbin/swapoff /dev/roswap0
+
+[Install]
+WantedBy=multi-user.target
